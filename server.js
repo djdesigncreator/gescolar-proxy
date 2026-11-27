@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 5.28.0';
+const VERSAO = 'gescolar-proxy 5.29.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -209,8 +209,10 @@ function erro(res, status, mensagem) { return res.status(status).json({ ok: fals
 //  os pagamentos online da escola (propinas, prestações e taxas de inscrição por M-Pesa, e-Mola ou cartão) ficam desligados.
 //  Continua a funcionar: a assinatura do Gescolar e as recargas de SMS (pagas ao Gescolar), o pagamento ao balcão (numerário) e os levantamentos do saldo que a escola já tinha.
 //  Render: PAGAMENTOS_ESCOLAS=sim volta a ligar para todas. Bubble (opcional, para mais tarde): Escola → «Pagamentos Online» (yes/no) liga uma escola de cada vez.
-const PAGAMENTOS_ESCOLAS = /^(1|sim|true)$/i.test(String(process.env.PAGAMENTOS_ESCOLAS || '').trim());
-const pagamentosOnline = e => PAGAMENTOS_ESCOLAS || !!(e && e['Pagamentos Online'] === true);
+// v5.29: pagamentos online das escolas LIGADOS por defeito. Para desligar todos: Render PAGAMENTOS_ESCOLAS=nao (aí só recebem as escolas com «Pagamentos Online» = yes).
+//        Com tudo ligado, uma escola pode ser desligada sozinha com «Pagamentos Online» = no.
+const PAGAMENTOS_ESCOLAS = !/^(0|nao|não|false|off|desligado)$/i.test(String(process.env.PAGAMENTOS_ESCOLAS || '').trim());
+const pagamentosOnline = e => PAGAMENTOS_ESCOLAS ? !(e && e['Pagamentos Online'] === false) : !!(e && e['Pagamentos Online'] === true);
 const MSG_SEM_PAGAMENTOS = 'Os pagamentos online desta escola estão desactivados. Para os activar, a escola precisa de ter a sua própria conta PaySuite e de entrar em contacto com o Gescolar (geral@gescolar.co.mz).';
 const MSG_SEM_PAGAMENTOS_FAMILIA = 'Esta escola ainda não recebe pagamentos online. Por favor pague na secretaria da escola.';
 async function resumoEscola(id) {
@@ -240,7 +242,7 @@ async function abrirSessao(userId, pl) {
 
 // ============================================================
 app.get('/', (req, res) => {
-  res.json({ ok: true, versao: VERSAO, bubble: BUBBLE_BASE && BUBBLE_TOKEN ? 'configurado' : 'em falta', sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'em falta', mozpayment: (process.env.MOZ_EMAIL && process.env.MOZ_SENHA && process.env.MOZ_WALLET) ? 'configurado' : 'em falta', c2b: MOZ_C2B_MODO === 'checkout' ? 'checkout ' + MOZ_C2B_PATH : 'directo (antigo)', b2c: MOZ_B2C_MODO === 'payout' ? MOZ_PAYOUT_PATH : 'antigo', webhook: process.env.MOZ_WEBHOOK_KEY ? 'configurado' : 'em falta', pagamentos_escolas: PAGAMENTOS_ESCOLAS ? 'ligados para todas' : 'desligados (só escolas com «Pagamentos Online»)', sms: (process.env.SMS_TOKEN && process.env.SMS_ORIGEM) ? 'configurado' : 'em falta', email: (RESEND_KEY && MAIL_FROM) ? 'resend' : 'bubble (workflow enviar-email)', ia: process.env.OPENAI_API_KEY ? 'configurado' : 'em falta', aulas_gravadas: STREAM_OK ? 'configurado' : 'em falta', aulas_ao_vivo: AGORA_OK ? 'configurado' : 'em falta', ficheiros: BUNNY_OK ? ('bunny' + (CDN_TOKEN_KEY ? ' com links que expiram' : ' SEM CDN_TOKEN_KEY')) : 'bubble', hora: new Date().toISOString() });
+  res.json({ ok: true, versao: VERSAO, bubble: BUBBLE_BASE && BUBBLE_TOKEN ? 'configurado' : 'em falta', sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'em falta', mozpayment: (process.env.MOZ_EMAIL && process.env.MOZ_SENHA && process.env.MOZ_WALLET) ? 'configurado' : 'em falta', c2b: MOZ_C2B_MODO === 'checkout' ? 'checkout ' + MOZ_C2B_PATH : 'directo (antigo)', b2c: MOZ_B2C_MODO === 'payout' ? MOZ_PAYOUT_PATH : 'antigo', webhook: process.env.MOZ_WEBHOOK_KEY ? 'configurado' : 'em falta', pagamentos_escolas: PAGAMENTOS_ESCOLAS ? 'ligados (M-Pesa, e-Mola e cartão)' : 'desligados (só escolas com «Pagamentos Online»)', tecnico: 'competências QNQP', sms: (process.env.SMS_TOKEN && process.env.SMS_ORIGEM) ? 'configurado' : 'em falta', email: (RESEND_KEY && MAIL_FROM) ? 'resend' : 'bubble (workflow enviar-email)', ia: process.env.OPENAI_API_KEY ? 'configurado' : 'em falta', aulas_gravadas: STREAM_OK ? 'configurado' : 'em falta', aulas_ao_vivo: AGORA_OK ? 'configurado' : 'em falta', ficheiros: BUNNY_OK ? ('bunny' + (CDN_TOKEN_KEY ? ' com links que expiram' : ' SEM CDN_TOKEN_KEY')) : 'bubble', hora: new Date().toISOString() });
 });
 
 // ============================================================
@@ -498,7 +500,7 @@ function niveisValidos(niveis) {
   return null;
 }
 const cursoEnsinoOut = c => ({ id: c._id, nome: c['Nome'] || '', sigla: c['Sigla'] || '', nivel: CODIGO_NIVEL[c['Nivel']] || c['Nivel'] || '', grau: c['Grau'] || '', area: c['Area'] || '',
-  duracao: Number(c['Duracao'] || 0) || 1, propina: Number(c['Propina Mensal'] || 0), coordenador: c['Coordenador'] || '' });
+  duracao: Number(c['Duracao'] || 0) || 1, propina: Number(c['Propina Mensal'] || 0), coordenador: c['Coordenador'] || '', avaliacao: avaliacaoCurso(c) });
 app.post('/ensino-cursos', exigeDireccao, rota(async (req, res) => {
   const f = daEscola(req.escola);
   const [cs, ts] = await Promise.all([procurarTodos('curso', f).catch(() => []), procurarTodos('turma', f)]);
@@ -518,8 +520,10 @@ app.post('/ensino-curso-guardar', exigeDireccao, rota(async (req, res) => {
   const campos = { 'Escola': req.escola, 'Nome': nome, 'Sigla': (txt(b.sigla, 10) || nome.split(/\s+/).filter(p => p.length > 2).map(p => p[0]).join('').slice(0, 5)).toUpperCase(),
     'Nivel': NIVEIS[nivel], 'Grau': grau, 'Area': txt(b.area, 80), 'Duracao': dur, 'Propina Mensal': Math.max(0, num(b.propina, 0)), 'Coordenador': txt(b.coordenador, 40), 'Activo': true };
   let id = b.id ? String(b.id) : null;
+  // v5.29: técnico → avaliação por competências (QNQP) ou clássica 0–20 (frequência e exame). Campo «Avaliacao» só se grava quando é «classica» ou já existia.
+  const cAntigo = id ? await daMinhaEscola('curso', id, req.escola) : null;
+  if (nivel === 'TEC' && (b.avaliacao === 'classica' || (cAntigo && cAntigo['Avaliacao']))) campos['Avaliacao'] = b.avaliacao === 'classica' ? 'classica' : 'competencias';
   if (id) {
-    await daMinhaEscola('curso', id, req.escola);
     const ts = await procurarTodos('turma', [{ key: 'Escola', constraint_type: 'equals', value: req.escola }, { key: 'Curso', constraint_type: 'equals', value: id }]);
     const maior = Math.max(0, ...ts.filter(t => t['Activa'] !== false).map(t => Number(t['Ano Curso'] || 0)));
     if (maior > dur) return erro(res, 400, 'Há turmas no ' + maior + 'º ano. A duração não pode ser menor do que ' + maior + ' anos.');
@@ -630,7 +634,7 @@ app.post('/turma-apagar', exigeDireccao, rota(async (req, res) => {
 }));
 
 // ---------- disciplinas ----------
-const discOut = d => ({ id: d._id, classes: d['Classes'] || [], curso: d['Curso'] || '', ano_curso: Number(d['Ano Curso'] || 0) || null, semestre: Number(d['Semestre'] || 0) || null, horas: Number(d['Horas'] || 0), tipo: d['Tipo'] || '', nome: d['Nome'], sigla: d['Sigla'] || '', cor: d['Cor'] || '#0A64DC', nivel: CODIGO_NIVEL[d['Nivel']] || d['Nivel'] || '', carga: d['Carga Semanal'] || 0, creditos: d['Creditos'] || 0, descritiva: !!d['Avaliacao Descritiva'] });
+const discOut = d => ({ id: d._id, classes: d['Classes'] || [], curso: d['Curso'] || '', ano_curso: Number(d['Ano Curso'] || 0) || null, semestre: Number(d['Semestre'] || 0) || null, horas: Number(d['Horas'] || 0), tipo: d['Tipo'] || '', nome: d['Nome'], sigla: d['Sigla'] || '', cor: d['Cor'] || '#0A64DC', nivel: CODIGO_NIVEL[d['Nivel']] || d['Nivel'] || '', carga: d['Carga Semanal'] || 0, creditos: d['Creditos'] || 0, descritiva: !!d['Avaliacao Descritiva'], codigo: d['Codigo'] || '', resultados: d['Resultados'] || '' });
 app.post('/disciplinas', exigeDireccao, rota(async (req, res) => {
   const l = await procurarTodos('disciplina', daEscola(req.escola));
   res.json({ ok: true, estrutura: ESTRUTURA, disciplinas: l.filter(d => d['Activa'] !== false).map(discOut).sort((a, b) => (a.nivel + a.nome).localeCompare(b.nivel + b.nome, 'pt')) });
@@ -650,10 +654,18 @@ app.post('/disciplina-guardar', exigeDireccao, rota(async (req, res) => {
     if (ano < 1 || ano > dur) return erro(res, 400, 'Escolha o ano (1 a ' + dur + ').');
     campos['Curso'] = c._id; campos['Ano Curso'] = ano;
     if (nivel === 'SUP') { const sm = Math.round(num(b.semestre, 0)); if (![1, 2].includes(sm)) return erro(res, 400, 'Escolha o semestre (1º ou 2º).'); campos['Semestre'] = sm; }
-    if (nivel === 'TEC') { campos['Horas'] = Math.max(0, Math.round(num(b.horas, 0))); campos['Tipo'] = TIPOS_MODULO.includes(b.tipo) ? b.tipo : 'Vocacional'; }
+    if (nivel === 'TEC') {
+      campos['Horas'] = Math.max(0, Math.round(num(b.horas, 0))); campos['Tipo'] = TIPOS_MODULO.includes(b.tipo) ? b.tipo : 'Vocacional';
+      campos['Creditos'] = Math.round(campos['Horas'] / 10);   // QNQP: 1 crédito = 10 horas
+    }
   }
   let id = b.id ? String(b.id) : null, novo = !id;
-  if (id) { await daMinhaEscola('disciplina', id, req.escola); await mudar('disciplina', id, campos); }
+  // v5.29: código do módulo e resultados de aprendizagem (campos Codigo e Resultados; só se gravam quando há texto ou já existiam)
+  const antiga = id ? await daMinhaEscola('disciplina', id, req.escola) : null;
+  const cod = txt(b.codigo, 20).toUpperCase(), ras = String(b.resultados || '').split(/\r?\n/).map(x => txt(x, 120)).filter(Boolean).slice(0, 15).join('\n');
+  if (cod || (antiga && antiga['Codigo'])) campos['Codigo'] = cod;
+  if (ras || (antiga && antiga['Resultados'])) campos['Resultados'] = ras;
+  if (id) { await mudar('disciplina', id, campos); }
   else id = await criar('disciplina', campos);
   // nova disciplina entra logo nas turmas que a usam
   if (novo) {
@@ -1142,6 +1154,16 @@ app.post('/relatorio', exigeDireccao, rota(async (req, res) => {
     out.colunas = ['Grupo', 'Valor', 'Alunos', 'M', 'F', 'Turmas'];
     out.linhas = Object.entries(porNivel).map(([n, l]) => { const k2 = conta(l); return ['Nível de ensino', n, k2.total, k2.m, k2.f, tAno.filter(t => NIVEIS_NOME[nvT(t)] === n).length]; })
       .concat(Object.entries(porAno).sort().map(([a, l]) => { const k2 = conta(l); return ['Ano lectivo', a, k2.total, k2.m, k2.f, ts.filter(t => t['Activa'] !== false && String(t['Ano Lectivo'] || '') === a).length]; }));
+  } else if (tipo === 'certificacao') {
+    // v5.29: técnico-profissional — módulos competentes, créditos, estágio e aptos à certificação
+    const l = activos.filter(e => e['Curso'] && nvT(T[e['Turma']]) === 'TEC').sort((a, c) => String(a['Nome']).localeCompare(String(c['Nome']), 'pt'));
+    const cache = {}, linhas = [];
+    for (const e of l) { const pc = await percursoTecnico(req.escola, e, cache); if (!pc) continue; const r = pc.resumo;
+      linhas.push([e['Numero'] || '', e['Nome'] || '', (T[e['Turma']] || {})['Nome'] || '', pc.curso.nome + ' (' + pc.curso.grau + ')', r.competentes + ' / ' + r.modulos, r.creditos + ' / ' + r.creditos_total, pc.estagio_nome, r.media == null ? '—' : r.media, r.apto ? 'Apto' : 'Faltam ' + r.faltam + ' módulo(s)' + (r.estagio_ok ? '' : ' e o estágio')]); }
+    out.titulo = 'Certificação · ensino técnico-profissional · ' + ano;
+    out.colunas = ['Número', 'Nome', 'Turma', 'Curso', 'Módulos competentes', 'Créditos', 'Estágio', 'Classificação', 'Situação'];
+    out.linhas = linhas;
+    out.resumo = [['Formandos', linhas.length], ['Aptos à certificação', linhas.filter(x => x[8] === 'Apto').length], ['Estágio concluído', linhas.filter(x => x[6] === ESTADOS_ESTAGIO.concluido).length], ['1 crédito', '10 horas (QNQP)']];
   } else return erro(res, 400, 'Escolha o tipo de relatório.');
   res.json(out);
 }));
@@ -1953,6 +1975,7 @@ app.post('/p/inicio', exigePortal, rota(async (req, res) => {
       faltas: await faltasDoEstudante(req.escola, e._id, cache).catch(err => { console.error('[portal] faltas', err.message); return []; }),
       notas: await notasDoEstudante(req.escola, e, cache).catch(err => { console.error('[portal] notas', err.message); return []; }),
       escolinha: ehESC(t) ? { diario: await diarioDoEstudante(req.escola, e._id).catch(() => []), autorizados: await autorizadosDe(req.escola, [e._id]).catch(() => []) } : null,
+      tecnico: (t && (t['Nivel'] === NIVEIS.TEC || t['Nivel'] === 'TEC') && e['Curso']) ? await percursoPortal(req.escola, e, cache) : null,
       conducao: await conducaoDoEstudante(req.escola, e._id, cache).catch(err => { console.error('[portal] condução', err.message); return null; }),
       comunicados: await comunicadosPara(req.escola, [e['Turma']].filter(Boolean), cache).catch(err => { console.error('[portal] comunicados', err.message); return []; }),
       propinas: ps,
@@ -2227,6 +2250,7 @@ function validarSemestral(g, estIds) {
   return Object.assign({ modo: 'semestral', colunas, notas }, lerObs(g.obs, estIds));
 }
 function mediasPauta(g, estId, R) {
+  if (g && g.modo === 'competencias') return resultadoComp(g, estId);
   if (g && g.modo === 'semestral') return mediasSem(g, estId, R);
   if (g && g.modo === 'descritiva') { const l = (g.notas || {})[estId] || {}; return { macs: null, acp: null, mt: null, completa: !!l.n, nivel: l.n || null }; }
   const n = ((g && g.notas) || {})[estId] || {};
@@ -2306,17 +2330,198 @@ async function atribuicoes(escola) {
   }
   return { turmas, profs, hs, pares };
 }
+// ============================================================
+//  ENSINO TÉCNICO-PROFISSIONAL (v5.29) — modelo moçambicano (QNQP / ANEP, Lei 6/2016)
+//  Formação baseada em padrões de competência. Cada módulo tem resultados de aprendizagem (RA).
+//  Cada RA é avaliado a partir de evidências (observação da prática, prova prática, teste escrito, oral, portfólio, projecto):
+//    C = Competente · AC = Ainda não competente. Quem fica AC tem reavaliação (recuperação).
+//  Módulo Competente = todos os RA Competentes. 1 crédito = 10 horas.
+//  Certificação: todos os módulos do curso Competentes + estágio profissional concluído com aproveitamento.
+//  (Nos CV do QNQP o certificado oficial é emitido pela ANEP; a escola emite a declaração e o registo de avaliação.)
+//  Bubble, campos novos (todos opcionais):
+//   Curso:      Avaliacao (text: competencias | classica)
+//   Disciplina: Codigo (text) · Resultados (text, um resultado de aprendizagem por linha)
+//   Estudante:  Estagio (text, JSON)
+//  Grelha da pauta: { modo:'competencias', ras:[{id,nome,ev:[…]}], notas:{ est:{ ra1:'C'|'AC', r_ra1:'C'|'AC', nota:0–20 } }, obs }
+// ============================================================
+const EVIDENCIAS = ['Observação da prática', 'Prova prática', 'Teste escrito', 'Oral', 'Portfólio', 'Projecto', 'Trabalho'];
+const RES_COMP = { C: 'Competente', AC: 'Ainda não competente' };
+const ESTADOS_COMP = { sem: 'Sem avaliação', curso: 'Em avaliação', competente: 'Competente', recuperacao: 'Em recuperação', anc: 'Ainda não competente' };
+const ESTADOS_ESTAGIO = { por_iniciar: 'Por iniciar', em_curso: 'Em curso', concluido: 'Concluído com aproveitamento', sem_aproveitamento: 'Sem aproveitamento' };
+const creditosModulo = d => Number(d['Creditos'] || 0) || Math.round(Number(d['Horas'] || 0) / 10);
+const rasDaDisc = d => String((d && d['Resultados']) || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean).slice(0, 15);
+function PAUTA_COMP(disc) {
+  const nomes = rasDaDisc(disc), ras = (nomes.length ? nomes : ['Resultado de aprendizagem 1', 'Resultado de aprendizagem 2', 'Resultado de aprendizagem 3'])
+    .map((n, i) => ({ id: 'ra' + (i + 1), nome: n.slice(0, 120), ev: ['Observação da prática', 'Prova prática'] }));
+  return { modo: 'competencias', ras, notas: {} };
+}
+const avaliacaoCurso = c => (c && String(c['Avaliacao'] || '').toLowerCase() === 'classica') ? 'classica' : 'competencias';
+async function ehCOMP(t) {
+  if (!t || !(t['Nivel'] === NIVEIS.TEC || t['Nivel'] === 'TEC')) return false;
+  if (!t['Curso']) return true;
+  const c = await obter('curso', t['Curso']).catch(() => null);
+  return avaliacaoCurso(c) === 'competencias';
+}
+function validarCompetencias(g, estIds) {
+  if (!g || typeof g !== 'object') return 'Pauta inválida.';
+  const vistos = new Set(), ras = [];
+  for (const r of (Array.isArray(g.ras) ? g.ras : [])) {
+    const id = String((r && r.id) || '').toLowerCase();
+    if (!/^ra[0-9]{1,3}$/.test(id) || vistos.has(id)) continue;
+    vistos.add(id);
+    ras.push({ id, nome: txt(r.nome, 120) || 'Resultado de aprendizagem', ev: (Array.isArray(r.ev) ? r.ev : []).filter(x => EVIDENCIAS.includes(x)).slice(0, 7) });
+  }
+  if (!ras.length) return 'O módulo precisa de pelo menos um resultado de aprendizagem.';
+  if (ras.length > 15) return 'No máximo 15 resultados de aprendizagem por módulo.';
+  const ids = new Set(ras.map(r => r.id)), notas = {};
+  for (const [est, linha] of Object.entries(g.notas || {})) {
+    if (!estIds.has(est) || !linha || typeof linha !== 'object') continue;
+    const l = {};
+    for (const [k, v] of Object.entries(linha)) {
+      if (v === null || v === '' || v === undefined) continue;
+      if (k === 'nota') {
+        const n = Number(String(v).replace(',', '.'));
+        if (!isFinite(n) || n < 0 || n > 20) return 'A classificação vai de 0 a 20. Verifique ' + v + '.';
+        l.nota = r1(n); continue;
+      }
+      const ra = k.startsWith('r_') ? k.slice(2) : k;
+      if (!ids.has(ra)) continue;
+      const val = String(v).toUpperCase();
+      if (!RES_COMP[val]) return 'Use C (Competente) ou AC (Ainda não competente).';
+      l[k] = val;
+    }
+    for (const ra of ids) if (l['r_' + ra] && l[ra] !== 'AC') delete l['r_' + ra];   // só há reavaliação de quem ficou AC
+    if (Object.keys(l).length) notas[est] = l;
+  }
+  return Object.assign({ modo: 'competencias', ras, notas }, lerObs(g.obs, estIds));
+}
+function resultadoComp(g, estId) {
+  const l = ((g && g.notas) || {})[estId] || {}, ras = (g && g.ras) || [];
+  let c = 0, ac = 0, rec = 0, falta = 0;
+  for (const r of ras) {
+    const f = l['r_' + r.id] || l[r.id];
+    if (!f) falta++;
+    else if (f === 'C') c++;
+    else if (l['r_' + r.id]) ac++;          // AC também na reavaliação
+    else rec++;                              // AC à espera da reavaliação
+  }
+  const estado = !ras.length || (c + ac + rec === 0) ? 'sem' : ac ? 'anc' : rec ? 'recuperacao' : falta ? 'curso' : 'competente';
+  const nota = typeof l.nota === 'number' ? l.nota : null;
+  return { estado, competente: estado === 'competente', c, total: ras.length, nota, mt: nota, completa: estado === 'competente' || estado === 'anc', aprovado: estado === 'competente' };
+}
+function lerEstagio(e) {
+  const s = lerJSON(e && e['Estagio'], {}) || {};
+  return { estado: ESTADOS_ESTAGIO[s.estado] ? s.estado : 'por_iniciar', local: s.local || '', supervisor: s.supervisor || '', tutor: s.tutor || '', inicio: s.inicio || '', fim: s.fim || '',
+    horas: Number(s.horas || 0), horas_exigidas: Number(s.horas_exigidas || 0), resultado: RES_COMP[s.resultado] ? s.resultado : '', nota: typeof s.nota === 'number' ? s.nota : null, obs: s.obs || '' };
+}
+// percurso de um estudante no curso: todos os módulos do curso, com o melhor resultado de todas as pautas da escola
+async function percursoTecnico(escola, est, cache) {
+  cache = cache || {};
+  if (!est['Curso']) return null;
+  const f = daEscola(escola);
+  const [curso, discs, pautas] = await Promise.all([
+    cache.curso && cache.curso[est['Curso']] ? cache.curso[est['Curso']] : obter('curso', est['Curso']).catch(() => null),
+    cache.discs || (cache.discs = procurarTodos('disciplina', f)),
+    cache.pautas || (cache.pautas = procurarTodos('pauta', f, 20000))]);
+  if (!curso) return null;
+  const mods = (await discs).filter(d => d['Curso'] === curso._id && d['Activa'] !== false)
+    .sort((a, b) => (Number(a['Ano Curso'] || 0) - Number(b['Ano Curso'] || 0)) || String(a['Codigo'] || a['Nome'] || '').localeCompare(String(b['Codigo'] || b['Nome'] || ''), 'pt'));
+  const PM = {};
+  for (const p of await pautas) {
+    if (!mods.some(m => m._id === p['Disciplina'])) continue;
+    const g = lerGrelha(p['Grelha']); if (!g || !(g.notas || {})[est._id]) continue;
+    (PM[p['Disciplina']] = PM[p['Disciplina']] || []).push({ g, p });
+  }
+  const ORDEM = { competente: 5, anc: 4, recuperacao: 3, curso: 2, sem: 1 };
+  const estagio = lerEstagio(est), classica = avaliacaoCurso(curso) === 'classica';
+  const R = classica ? regrasPauta(await resumoEscola(escola)) : null;
+  const modulos = mods.map(d => {
+    let best = { estado: 'sem', nota: null }, periodo = null, publicado = false;
+    for (const x of PM[d._id] || []) {
+      let r;
+      if (x.g.modo === 'competencias') r = resultadoComp(x.g, est._id);
+      else if (x.g.modo === 'semestral') { const m = mediasSem(x.g, est._id, R || regrasPauta(null)); r = { estado: m.aprovado ? 'competente' : m.completa ? 'anc' : m.freq === null ? 'sem' : 'curso', nota: m.final }; }
+      else continue;
+      if ((ORDEM[r.estado] || 0) > (ORDEM[best.estado] || 0)) { best = r; periodo = Number(x.p['Trimestre']); publicado = !!x.p['Publicado']; }
+    }
+    const tipo = d['Tipo'] || 'Vocacional';
+    if (tipo === 'Estágio' && best.estado === 'sem' && estagio.estado === 'concluido') best = { estado: 'competente', nota: estagio.nota };
+    return { id: d._id, codigo: d['Codigo'] || '', nome: d['Nome'] || '', tipo, ano: Number(d['Ano Curso'] || 0) || null, horas: Number(d['Horas'] || 0), creditos: creditosModulo(d),
+      estado: best.estado, estado_nome: ESTADOS_COMP[best.estado], nota: best.nota == null ? null : best.nota, periodo, publicado };
+  });
+  const feitos = modulos.filter(m => m.estado === 'competente');
+  const estagioOk = estagio.estado === 'concluido';
+  const cred = feitos.reduce((a, m) => a + m.creditos, 0), credTot = modulos.reduce((a, m) => a + m.creditos, 0);
+  const comNota = feitos.filter(m => typeof m.nota === 'number');
+  const media = comNota.length ? r1(comNota.reduce((a, m) => a + m.nota * (m.creditos || 1), 0) / comNota.reduce((a, m) => a + (m.creditos || 1), 0)) : null;
+  const faltam = modulos.filter(m => m.estado !== 'competente');
+  return { curso: { id: curso._id, nome: curso['Nome'] || '', grau: curso['Grau'] || '', duracao: Number(curso['Duracao'] || 0) || 1, avaliacao: avaliacaoCurso(curso) },
+    ano: Number(est['Ano Curso'] || 0) || null, modulos, estagio, estagio_nome: ESTADOS_ESTAGIO[estagio.estado],
+    resumo: { modulos: modulos.length, competentes: feitos.length, creditos: cred, creditos_total: credTot, horas: feitos.reduce((a, m) => a + m.horas, 0), media,
+      apto: modulos.length > 0 && !faltam.length && estagioOk, faltam: faltam.length, estagio_ok: estagioOk,
+      emissor: /^CV/.test(curso['Grau'] || '') ? 'O certificado vocacional (' + curso['Grau'] + ') é emitido pela ANEP. A escola emite a declaração de conclusão e o registo de avaliação.' : 'A escola emite o certificado de conclusão do curso.' } };
+}
+app.post('/tecnico-percurso', exigeDireccao, rota(async (req, res) => {
+  const e = await daMinhaEscola('estudante', String((req.body || {}).estudante || ''), req.escola);
+  const pc = await percursoTecnico(req.escola, e);
+  if (!pc) return erro(res, 400, 'Este estudante não está num curso do ensino técnico-profissional.');
+  const esc = await obter('escola', req.escola).catch(() => ({}));
+  res.json({ ok: true, estudante: { id: e._id, nome: e['Nome'] || '', numero: e['Numero'] || '', nascimento: e['Data Nascimento'] || '' },
+    escola: { nome: esc['Nome'] || '', logotipo: esc['Logotipo'] || '', morada: esc['Morada'] || esc['Endereco'] || '', director: esc['Director'] || '' }, percurso: pc, evidencias: EVIDENCIAS });
+}));
+app.post('/tecnico-estagio-guardar', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {};
+  const e = await daMinhaEscola('estudante', String(b.estudante || ''), req.escola);
+  if (!e['Curso']) return erro(res, 400, 'O estágio é do ensino técnico-profissional.');
+  const estado = ESTADOS_ESTAGIO[b.estado] ? b.estado : 'por_iniciar';
+  const dOk = d => !d || /^\d{4}-\d{2}-\d{2}$/.test(String(d));
+  if (!dOk(b.inicio) || !dOk(b.fim)) return erro(res, 400, 'Datas no formato AAAA-MM-DD.');
+  if (b.inicio && b.fim && b.fim < b.inicio) return erro(res, 400, 'A data de fim é antes da data de início.');
+  let nota = null;
+  if (b.nota !== null && b.nota !== undefined && b.nota !== '') { nota = Number(String(b.nota).replace(',', '.')); if (!isFinite(nota) || nota < 0 || nota > 20) return erro(res, 400, 'A classificação do estágio vai de 0 a 20.'); nota = r1(nota); }
+  const resultado = estado === 'concluido' ? 'C' : estado === 'sem_aproveitamento' ? 'AC' : '';
+  if (estado === 'concluido' && !txt(b.local, 120)) return erro(res, 400, 'Escreva o local (empresa ou instituição) do estágio.');
+  const s = { estado, local: txt(b.local, 120), supervisor: txt(b.supervisor, 80), tutor: txt(b.tutor, 80), inicio: b.inicio || '', fim: b.fim || '',
+    horas: Math.max(0, Math.round(num(b.horas, 0))), horas_exigidas: Math.max(0, Math.round(num(b.horas_exigidas, 0))), resultado, nota, obs: txt(b.obs, 600) };
+  if (estado === 'concluido' && s.horas_exigidas && s.horas < s.horas_exigidas) return erro(res, 400, 'O estágio tem ' + s.horas + ' horas e o curso exige ' + s.horas_exigidas + '. Corrija as horas ou mude o estado para «Em curso».');
+  await mudar('estudante', e._id, { 'Estagio': JSON.stringify(s) });
+  res.json({ ok: true, estagio: lerEstagio({ 'Estagio': JSON.stringify(s) }) });
+}));
+// lista da turma (técnico): módulos competentes, créditos, estágio e aptos à certificação
+app.post('/tecnico-turma', exigeDireccao, rota(async (req, res) => {
+  const t = await daMinhaEscola('turma', String((req.body || {}).turma || ''), req.escola);
+  if (!t['Curso']) return erro(res, 400, 'Escolha uma turma de um curso técnico-profissional.');
+  const ests = (await procurarTodos('estudante', daEscola(req.escola).concat([{ key: 'Turma', constraint_type: 'equals', value: t._id }])))
+    .filter(e => (e['Estado'] || 'activo') === 'activo').sort((a, b) => String(a['Nome'] || '').localeCompare(String(b['Nome'] || ''), 'pt'));
+  const cache = {}, linhas = [];
+  for (const e of ests) { const p = await percursoTecnico(req.escola, e, cache); if (p) linhas.push({ id: e._id, nome: e['Nome'] || '', numero: e['Numero'] || '', resumo: p.resumo, estagio: p.estagio_nome, estagio_estado: p.estagio.estado }); }
+  res.json({ ok: true, turma: { id: t._id, nome: t['Nome'] || '' }, estudantes: linhas });
+}));
+// portal: percurso do educando (só módulos de pautas publicadas)
+async function percursoPortal(escola, est, cache) {
+  const p = await percursoTecnico(escola, est, cache).catch(err => { console.error('[portal] percurso técnico', err.message); return null; });
+  if (!p) return null;
+  p.modulos.forEach(m => { if (!m.publicado && m.estado !== 'sem' && !(m.tipo === 'Estágio' && p.estagio.estado === 'concluido')) { m.estado = 'sem'; m.estado_nome = ESTADOS_COMP.sem; m.nota = null; } });
+  const feitos = p.modulos.filter(m => m.estado === 'competente');
+  p.resumo.competentes = feitos.length; p.resumo.creditos = feitos.reduce((a, m) => a + m.creditos, 0); p.resumo.horas = feitos.reduce((a, m) => a + m.horas, 0);
+  const cn = feitos.filter(m => typeof m.nota === 'number'); p.resumo.media = cn.length ? r1(cn.reduce((a, m) => a + m.nota * (m.creditos || 1), 0) / cn.reduce((a, m) => a + (m.creditos || 1), 0)) : null;
+  p.resumo.faltam = p.modulos.length - feitos.length; p.resumo.apto = p.modulos.length > 0 && !p.resumo.faltam && p.resumo.estagio_ok;
+  delete p.estagio.obs;
+  return p;
+}
 async function dadosPauta(escola, turmaId, discId, tri) {
   const [turma, disc, regrasEsc] = await Promise.all([daMinhaEscola('turma', turmaId, escola), daMinhaEscola('disciplina', discId, escola), resumoEscola(escola)]);
   const ests = (await procurarTodos('estudante', [{ key: 'Escola', constraint_type: 'equals', value: escola }, { key: 'Turma', constraint_type: 'equals', value: turmaId }]))
     .filter(e => (e['Estado'] || 'activo') === 'activo').sort((a, b) => String(a['Nome'] || '').localeCompare(String(b['Nome'] || ''), 'pt'));
   const reg = await pautaDe(escola, turmaId, discId, tri);
-  const desc = ehESC(turma), sem = ehSEM(turma);
+  const desc = ehESC(turma), comp = await ehCOMP(turma), sem = !comp && ehSEM(turma);
   if (Number(tri) > PERIODOS(turma)) { const e = new Error('No ensino superior e técnico há só 2 semestres.'); e.publico = 400; throw e; }
-  let grelha = (reg && lerGrelha(reg['Grelha'])) || (desc ? { modo: 'descritiva', notas: {} } : sem ? PAUTA_SEM() : PAUTA_NOVA());
+  let grelha = (reg && lerGrelha(reg['Grelha'])) || (desc ? { modo: 'descritiva', notas: {} } : comp ? PAUTA_COMP(disc) : sem ? PAUTA_SEM() : PAUTA_NOVA());
   if (desc && grelha.modo !== 'descritiva') grelha = { modo: 'descritiva', notas: {} };
+  if (comp && grelha.modo !== 'competencias') grelha = PAUTA_COMP(disc);
   if (sem && grelha.modo !== 'semestral') grelha = PAUTA_SEM();
-  return { turma: { id: turma._id, nome: turma['Nome'] || '' }, disciplina: { id: disc._id, nome: disc['Nome'] || '', cor: disc['Cor'] || '#0A64DC', creditos: Number(disc['Creditos'] || 0) }, trimestre: Number(tri), modo: desc ? 'descritiva' : sem ? 'semestral' : 'numerica',
+  return { turma: { id: turma._id, nome: turma['Nome'] || '' }, disciplina: { id: disc._id, nome: disc['Nome'] || '', codigo: disc['Codigo'] || '', tipo: disc['Tipo'] || '', horas: Number(disc['Horas'] || 0), cor: disc['Cor'] || '#0A64DC', creditos: comp ? creditosModulo(disc) : Number(disc['Creditos'] || 0) }, trimestre: Number(tri), modo: desc ? 'descritiva' : comp ? 'competencias' : sem ? 'semestral' : 'numerica',
+    evidencias: comp ? EVIDENCIAS : undefined,
     estudantes: ests.map(e => ({ id: e._id, nome: e['Nome'] || '', numero: e['Numero'] || '' })), grelha, publicado: !!(reg && reg['Publicado']),
     actualizado: reg ? (reg['Modified Date'] || null) : null, actualizado_por: reg ? (reg['Actualizado Por'] || '') : '',
     regras: regrasPauta(regrasEsc), ia: !!OPENAI_KEY };
@@ -2326,7 +2531,7 @@ async function guardarPauta(req, res, quem) {
   if (!trimestreOk(b.trimestre)) return erro(res, 400, 'Escolha o trimestre (1, 2 ou 3).');
   const d = await dadosPauta(req.escola, String(b.turma || ''), String(b.disciplina || ''), b.trimestre);
   const ids = new Set(d.estudantes.map(e => e.id));
-  const g = d.modo === 'descritiva' ? validarDescritiva(b.grelha, ids) : d.modo === 'semestral' ? validarSemestral(b.grelha, ids) : validarPauta(b.grelha, ids);
+  const g = d.modo === 'descritiva' ? validarDescritiva(b.grelha, ids) : d.modo === 'competencias' ? validarCompetencias(b.grelha, ids) : d.modo === 'semestral' ? validarSemestral(b.grelha, ids) : validarPauta(b.grelha, ids);
   if (typeof g === 'string') return erro(res, 400, g);
   const campos = { 'Escola': req.escola, 'Turma': d.turma.id, 'Disciplina': d.disciplina.id, 'Trimestre': d.trimestre, 'Grelha': JSON.stringify(g), 'Publicado': !!b.publicado, 'Actualizado Por': quem };
   const reg = await pautaDe(req.escola, d.turma.id, d.disciplina.id, d.trimestre);
@@ -2391,6 +2596,7 @@ const IA_SISTEMA = 'És um professor experiente de uma escola em Moçambique e e
   '- Não repitas números de notas; descreve o desempenho.\n' +
   '- Varia a forma das frases de estudante para estudante.\n' +
   'Responde só com JSON no formato {"apreciacoes":{"E1":"texto","E2":"texto"}}, com uma entrada para cada código recebido.';
+const IA_TECNICO = '\nNesta turma (ensino técnico-profissional, modelo de competências do QNQP) cada resultado de aprendizagem é Competente ou Ainda não competente. Diz que resultados já domina e, se houver algum ainda não competente, indica o que praticar para a reavaliação. Não fales em notas negativas nem positivas.';
 const IA_ESCOLINHA = '\nNesta turma (escolinha/pré-escolar) as áreas são avaliadas como Adquirido, Em aquisição ou Não adquirido. Escreve para os pais, com linguagem simples e carinhosa, e sugere uma actividade simples para casa quando a área está em aquisição ou não adquirida.';
 async function iaApreciacoes(req, res) {
   const b = req.body || {};
@@ -2400,7 +2606,7 @@ async function iaApreciacoes(req, res) {
   try {
     const d = await dadosPauta(req.escola, String(b.turma || ''), String(b.disciplina || ''), b.trimestre);
     const ids = new Set(d.estudantes.map(e => e.id));
-    const g = d.modo === 'descritiva' ? validarDescritiva(b.grelha, ids) : d.modo === 'semestral' ? validarSemestral(b.grelha, ids) : validarPauta(b.grelha, ids);
+    const g = d.modo === 'descritiva' ? validarDescritiva(b.grelha, ids) : d.modo === 'competencias' ? validarCompetencias(b.grelha, ids) : d.modo === 'semestral' ? validarSemestral(b.grelha, ids) : validarPauta(b.grelha, ids);
     if (typeof g === 'string') return erro(res, 400, g);
     const R = d.regras, todas = b.todas === true;
     // faltas de cada estudante nesta disciplina (ou na chamada do dia), em todo o ano
@@ -2416,6 +2622,11 @@ async function iaApreciacoes(req, res) {
       if (ja && !todas) return;
       const l = g.notas[e.id] || {}, x = { faltas: faltas[e.id] || 0 };
       if (d.modo === 'descritiva') { if (!l.n) return; x.nivel = NIVEIS_DESC[l.n]; }
+      else if (d.modo === 'competencias') {
+        const m = resultadoComp(g, e.id); if (m.estado === 'sem') return;
+        x.resultados = g.ras.map(r => { const v = l['r_' + r.id] || l[r.id]; return r.nome + ': ' + (v ? RES_COMP[v] + (l['r_' + r.id] ? ' (na reavaliação)' : '') : 'por avaliar'); });
+        x.situacao = ESTADOS_COMP[m.estado]; if (m.nota !== null) x.classificacao = m.nota;
+      }
       else if (d.modo === 'semestral') {
         const m = mediasSem(g, e.id, R); if (m.freq === null) return;
         x.avaliacoes = g.colunas.filter(c => c.tipo === 'F' && typeof l[c.id] === 'number').map(c => c.nome + ': ' + l[c.id]);
@@ -2432,13 +2643,13 @@ async function iaApreciacoes(req, res) {
       return erro(res, 400, !algum ? 'Lance primeiro as notas: a IA escreve as apreciações a partir delas.' : 'Todos os estudantes com notas já têm apreciação. Use «Reescrever todas» para pedir novas.');
     }
     const uso = await iaReservar(req.escola);
-    const periodo = d.modo === 'semestral' ? d.trimestre + 'º semestre' : d.trimestre + 'º trimestre';
-    const sistema = IA_SISTEMA + (d.modo === 'descritiva' ? IA_ESCOLINHA : '');
+    const periodo = (d.modo === 'semestral' || d.modo === 'competencias') ? d.trimestre + 'º semestre' : d.trimestre + 'º trimestre';
+    const sistema = IA_SISTEMA + (d.modo === 'descritiva' ? IA_ESCOLINHA : d.modo === 'competencias' ? IA_TECNICO : '');
     const out = {};
     for (let i = 0; i < alvo.length; i += 35) {     // turmas grandes vão em partes
       const parte = alvo.slice(i, i + 35);
       const dados = { disciplina: d.disciplina.nome, turma: d.turma.nome, periodo,
-        escala: d.modo === 'descritiva' ? 'Adquirido / Em aquisição / Não adquirido' : 'notas de 0 a 20; positiva a partir de ' + R.aprovacao,
+        escala: d.modo === 'descritiva' ? 'Adquirido / Em aquisição / Não adquirido' : d.modo === 'competencias' ? 'cada resultado de aprendizagem: Competente ou Ainda não competente (com reavaliação)' : 'notas de 0 a 20; positiva a partir de ' + R.aprovacao,
         estudantes: Object.fromEntries(parte.map((a, k) => ['E' + (i + k + 1), a.x])) };
       const j = await openaiJSON(sistema, JSON.stringify(dados), 150 * parte.length + 400);
       const ap = (j && j.apreciacoes) || {};
@@ -2534,16 +2745,16 @@ app.post('/pautas-turma', exigeDireccao, rota(async (req, res) => {
       existe: !!reg, publicado: !!(reg && reg['Publicado']), grelha: reg ? lerGrelha(reg['Grelha']) : null, actualizado_por: reg ? (reg['Actualizado Por'] || '') : '' };
   }).sort((x, y) => x.nome.localeCompare(y.nome, 'pt'));
   const activos = ests.filter(e => (e['Estado'] || 'activo') === 'activo').sort((x, y) => String(x['Nome'] || '').localeCompare(String(y['Nome'] || ''), 'pt'));
-  const R = regrasPauta(esc), semT = ehSEM(turma);
+  const R = regrasPauta(esc), compT = await ehCOMP(turma), semT = ehSEM(turma);
   if (tri > PERIODOS(turma)) return erro(res, 400, 'No ensino superior e técnico há só 2 semestres.');
   res.json({ ok: true, turma: { id: turma._id, nome: turma['Nome'] || '' }, trimestre: tri,
     regras: regrasPauta(esc),
-    disciplinas: lista.map(d => ({ id: d.id, nome: d.nome, cor: d.cor, creditos: Number(DM[d.id]['Creditos'] || 0), professores: d.professores, existe: d.existe, publicado: d.publicado, actualizado_por: d.actualizado_por,
+    disciplinas: lista.map(d => ({ id: d.id, nome: d.nome, codigo: DM[d.id]['Codigo'] || '', cor: d.cor, creditos: compT ? creditosModulo(DM[d.id]) : Number(DM[d.id]['Creditos'] || 0), professores: d.professores, existe: d.existe, publicado: d.publicado, actualizado_por: d.actualizado_por,
       lancadas: d.grelha ? Object.keys(d.grelha.notas || {}).length : 0 })),
     estudantes: activos.map(e => ({ id: e._id, nome: e['Nome'] || '', numero: e['Numero'] || '',
       medias: Object.fromEntries(lista.map(d => [d.id, d.grelha ? (d.grelha.modo === 'descritiva' ? (mediasPauta(d.grelha, e._id).nivel) : mediasPauta(d.grelha, e._id, R).mt) : null])),
-      estados: semT ? Object.fromEntries(lista.map(d => [d.id, d.grelha && d.grelha.modo === 'semestral' ? mediasSem(d.grelha, e._id, R).estado : null])) : undefined })),
-    modo: ehESC(turma) ? 'descritiva' : semT ? 'semestral' : 'numerica', periodos: PERIODOS(turma) });
+      estados: semT ? Object.fromEntries(lista.map(d => [d.id, !d.grelha ? null : d.grelha.modo === 'competencias' ? resultadoComp(d.grelha, e._id).estado : d.grelha.modo === 'semestral' ? mediasSem(d.grelha, e._id, R).estado : null])) : undefined })),
+    modo: ehESC(turma) ? 'descritiva' : compT ? 'competencias' : semT ? 'semestral' : 'numerica', periodos: PERIODOS(turma) });
 }));
 app.post('/pautas-publicar', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {}, tri = Number(b.trimestre);
@@ -2567,6 +2778,13 @@ async function notasDoEstudante(escola, est, cache) {
     const linha = (g.notas || {})[est._id] || {};
     const m = mediasPauta(g, est._id);
     const o = out[d._id] = out[d._id] || { disciplina: d['Nome'] || '', cor: d['Cor'] || '#0A64DC', trimestres: {} };
+    if (g.modo === 'competencias') {
+      const m3 = resultadoComp(g, est._id);
+      o.competencias = true; o.codigo = d['Codigo'] || ''; o.creditos = creditosModulo(d); o.horas = Number(d['Horas'] || 0);
+      o.trimestres[Number(p['Trimestre'])] = { competencias: true, ras: (g.ras || []).map(r => ({ nome: r.nome, r: linha[r.id] || null, reav: linha['r_' + r.id] || null })),
+        estado: m3.estado, estado_nome: ESTADOS_COMP[m3.estado], competente: m3.competente, nota: m3.nota, mt: m3.nota, completa: m3.completa, obs: (g.obs || {})[est._id] || '' };
+      continue;
+    }
     if (g.modo === 'semestral') {
       if (!cache.R) cache.R = regrasPauta(await resumoEscola(escola));
       const m2 = mediasSem(g, est._id, cache.R);
