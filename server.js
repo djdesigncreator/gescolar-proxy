@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.0.0';
+const VERSAO = 'gescolar-proxy 6.0.1';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -342,7 +342,7 @@ async function abrirSessao(userId, pl) {
 
 // ============================================================
 app.get('/', (req, res) => {
-  res.json({ ok: true, versao: VERSAO, dados: SUPA ? (DADOS_OK ? 'supabase' : 'supabase (falta SUPABASE_URL ou SUPABASE_SERVICE_KEY)') : 'bubble', bubble: BUBBLE_BASE && BUBBLE_TOKEN ? 'configurado' : 'em falta', migracao: MIGRACAO.estado, sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'em falta', mozpayment: (process.env.MOZ_EMAIL && process.env.MOZ_SENHA && process.env.MOZ_WALLET) ? 'configurado' : 'em falta', c2b: MOZ_C2B_MODO === 'checkout' ? 'checkout ' + MOZ_C2B_PATH : 'directo (antigo)', b2c: MOZ_B2C_MODO === 'payout' ? MOZ_PAYOUT_PATH : 'antigo', webhook: process.env.MOZ_WEBHOOK_KEY ? 'configurado' : 'em falta', pagamentos_escolas: PAGAMENTOS_ESCOLAS ? 'ligados (M-Pesa, e-Mola e cartão)' : 'desligados (só escolas com «Pagamentos Online»)', tecnico: 'competências QNQP', sms: (process.env.SMS_TOKEN && process.env.SMS_ORIGEM) ? 'configurado' : 'em falta', email: (RESEND_KEY && MAIL_FROM) ? 'resend' : (SUPA ? 'EM FALTA (RESEND_KEY)' : 'bubble (workflow enviar-email)'), ia: process.env.OPENAI_API_KEY ? 'configurado' : 'em falta', aulas_gravadas: STREAM_OK ? 'configurado' : 'em falta', aulas_ao_vivo: AGORA_OK ? 'configurado' : 'em falta', ficheiros: BUNNY_OK ? ('bunny' + (CDN_TOKEN_KEY ? ' com links que expiram' : ' SEM CDN_TOKEN_KEY')) : (SUPA ? 'supabase storage' : 'bubble'), hora: new Date().toISOString() });
+  res.json({ ok: true, versao: VERSAO, dados: SUPA ? (DADOS_OK ? 'supabase' : 'supabase (falta SUPABASE_URL ou SUPABASE_SERVICE_KEY)') : 'bubble', bubble: BUBBLE_BASE && BUBBLE_TOKEN ? 'configurado' : 'em falta', migracao: MIGRACAO.estado, migrar_chave: MIGRAR_K ? (MIGRAR_K.length >= 16 ? 'configurada (' + MIGRAR_K.length + ' caracteres)' : 'CURTA (' + MIGRAR_K.length + ' caracteres, precisa de 16)') : 'em falta', supabase: SUPA_URL && SUPA_KEY ? 'configurado' : 'em falta', sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'em falta', mozpayment: (process.env.MOZ_EMAIL && process.env.MOZ_SENHA && process.env.MOZ_WALLET) ? 'configurado' : 'em falta', c2b: MOZ_C2B_MODO === 'checkout' ? 'checkout ' + MOZ_C2B_PATH : 'directo (antigo)', b2c: MOZ_B2C_MODO === 'payout' ? MOZ_PAYOUT_PATH : 'antigo', webhook: process.env.MOZ_WEBHOOK_KEY ? 'configurado' : 'em falta', pagamentos_escolas: PAGAMENTOS_ESCOLAS ? 'ligados (M-Pesa, e-Mola e cartão)' : 'desligados (só escolas com «Pagamentos Online»)', tecnico: 'competências QNQP', sms: (process.env.SMS_TOKEN && process.env.SMS_ORIGEM) ? 'configurado' : 'em falta', email: (RESEND_KEY && MAIL_FROM) ? 'resend' : (SUPA ? 'EM FALTA (RESEND_KEY)' : 'bubble (workflow enviar-email)'), ia: process.env.OPENAI_API_KEY ? 'configurado' : 'em falta', aulas_gravadas: STREAM_OK ? 'configurado' : 'em falta', aulas_ao_vivo: AGORA_OK ? 'configurado' : 'em falta', ficheiros: BUNNY_OK ? ('bunny' + (CDN_TOKEN_KEY ? ' com links que expiram' : ' SEM CDN_TOKEN_KEY')) : (SUPA ? 'supabase storage' : 'bubble'), hora: new Date().toISOString() });
 });
 
 // ============================================================
@@ -6064,9 +6064,14 @@ const TABELAS_MIGRAR = ['escola', 'user', 'curso', 'turma', 'disciplina', 'profe
   'horario', 'chamada', 'falta', 'pauta', 'comunicado', 'linkinscricao', 'inscricaoonline', 'diarioentrada', 'autorizadorecolha', 'chatturma', 'mensagemchat', 'planoaula', 'aulavideo', 'aulaaovivo',
   'cursoconducao', 'inscricaoconducao', 'viatura', 'aulapratica', 'exameconducao', 'aulateorica', 'perguntacodigo', 'testecodigo', 'licaocodigo'];
 const MIGRACAO = { estado: 'parada', inicio: null, fim: null, tabelas: {}, erro: null };
-function chaveMigrarOk(c) {
-  const k = process.env.MIGRAR_CHAVE || '';
-  return k.length >= 16 && typeof c === 'string' && c.length === k.length && crypto.timingSafeEqual(Buffer.from(c), Buffer.from(k));
+// v6.0.1: aceita a MIGRAR_CHAVE (sem espaços à volta) OU a sessão do administrador da plataforma (PLATAFORMA_EMAILS)
+const MIGRAR_K = String(process.env.MIGRAR_CHAVE || '').trim();
+function chaveMigrarOk(c, req) {
+  const s = req && sessaoDo(req);
+  if (s && (s.pl === 1 || s.p === 'Plataforma')) return true;
+  c = String(c == null ? '' : c).trim();
+  const a = Buffer.from(c), b = Buffer.from(MIGRAR_K);
+  return MIGRAR_K.length >= 16 && a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 function paraSupabase(tipo, x) {
   const o = Object.assign({}, x);
@@ -6081,7 +6086,9 @@ async function migrarTudo() {
       let cursor = 0;
       try {
         for (;;) {
-          const d = await pedido(BUBBLE_BASE + '/' + tipo + '?limit=100&cursor=' + cursor + '&sort_field=Created%20Date&descending=false', 'GET');
+          let d;
+          try { d = await pedido(BUBBLE_BASE + '/' + tipo + '?limit=100&cursor=' + cursor + '&sort_field=Created%20Date&descending=false', 'GET'); }
+          catch (e) { if (cursor === 0 && (e.status === 404 || e.status === 400)) { e.semTabela = true; } throw e; }
           const r = (d && d.response) || {}, lista = r.results || [];
           if (!lista.length) break;
           t.lidos += lista.length;
@@ -6091,7 +6098,7 @@ async function migrarTudo() {
         }
         t.estado = 'feita';
       } catch (e) {
-        if (e.status === 404 || e.status === 400) { t.estado = 'não existe no Bubble'; continue; }
+        if (e.semTabela) { t.estado = 'não existe no Bubble'; continue; }
         t.estado = 'erro'; t.erro = String(e.message).slice(0, 300); throw e;
       }
       try { t.no_supabase = await rpc('gs_contar', { p_tipo: tipo }); } catch (e) {}
@@ -6101,7 +6108,7 @@ async function migrarTudo() {
   MIGRACAO.fim = new Date().toISOString();
 }
 app.post('/migrar-bubble', (req, res) => {
-  if (!chaveMigrarOk((req.body || {}).chave)) return erro(res, 403, 'Chave de migração errada ou MIGRAR_CHAVE em falta no Render.');
+  if (!chaveMigrarOk((req.body || {}).chave, req)) return erro(res, 403, 'Sem autorização: entre na Plataforma como administrador, ou use a MIGRAR_CHAVE do Render.');
   if (!BUBBLE_BASE || !BUBBLE_TOKEN) return erro(res, 400, 'Para migrar, o Render precisa ainda de BUBBLE_BASE e BUBBLE_TOKEN.');
   if (!SUPA_URL || !SUPA_KEY) return erro(res, 400, 'Falta SUPABASE_URL ou SUPABASE_SERVICE_KEY no Render.');
   if (MIGRACAO.estado === 'a correr') return res.json({ ok: true, ja: true, migracao: MIGRACAO });
@@ -6109,7 +6116,7 @@ app.post('/migrar-bubble', (req, res) => {
   res.json({ ok: true, migracao: MIGRACAO });
 });
 app.post('/migrar-estado', (req, res) => {
-  if (!chaveMigrarOk((req.body || {}).chave)) return erro(res, 403, 'Chave de migração errada.');
+  if (!chaveMigrarOk((req.body || {}).chave, req)) return erro(res, 403, 'Sem autorização: entre na Plataforma como administrador, ou use a MIGRAR_CHAVE do Render.');
   res.json({ ok: true, dados: DADOS, migracao: MIGRACAO });
 });
 
