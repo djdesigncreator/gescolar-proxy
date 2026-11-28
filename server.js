@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.0.1';
+const VERSAO = 'gescolar-proxy 6.1.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -953,8 +953,26 @@ async function escolherTurma(escolaId, alvo, anoLectivo, cfg) {
     campos['Disciplinas'] = todas.filter(d => discServeTurma(d, campos)).map(d => d._id);
     const id = await criar('turma', campos);
     console.log('[matriculas] turma criada: ' + campos['Nome'] + ' (' + escolaId + ')');
+    // v6.1: avisa o administrador principal da escola por email (não atrasa nem impede a matrícula)
+    avisarTurmaNova(escolaId, campos, modelo, cfg, qual).catch(e => console.error('[matriculas] email turma nova:', e.message));
     return { turma: Object.assign({ _id: id }, campos), criada: true };
   }
+}
+// v6.1: email ao administrador principal (a primeira conta da Direcção da escola; sem ela, o email da escola)
+async function avisarTurmaNova(escolaId, nova, cheia, cfg, qual) {
+  const [esc, users] = await Promise.all([obter('escola', escolaId).catch(() => null), procurarTodos('user', daEscola(escolaId), 200).catch(() => [])]);
+  const dir = users.filter(u => u['Papel'] === 'Direccao' && u['Activo'] !== false && emailDoUser(u))
+    .sort((a, b) => String(a['Created Date'] || '').localeCompare(String(b['Created Date'] || '')))[0];
+  const para = (dir && emailDoUser(dir)) || (esc && esc['Email']) || '';
+  if (!para) { console.log('[matriculas] turma nova sem email para avisar (' + escolaId + ')'); return { ok: false }; }
+  const escNome = (esc && esc['Nome']) || 'a sua escola';
+  const blocos = [
+    { p: (cheia ? 'A turma «' + cheia['Nome'] + '» chegou ao limite de ' + (Number(cheia['Capacidade']) || cfg.turma_max) + ' alunos.' : 'Ainda não havia turma da ' + qual + ' para ' + nova['Ano Lectivo'] + '.') +
+         ' O Gescolar criou automaticamente a turma «' + nova['Nome'] + '» (ano lectivo ' + nova['Ano Lectivo'] + ') e as próximas matrículas da ' + qual + ' vão para ela.' },
+    { p: 'Confira os dados da turma nova na área da Direcção: sala, turno, director de turma e propina. O turno e a propina foram copiados da turma anterior; a capacidade é de ' + nova['Capacidade'] + ' alunos.' },
+    { botao: 'Abrir Cursos e turmas', link: linkPagina('direccao') + '#turmas' },
+    { nota: 'Recebe este aviso porque a criação automática de turmas está ligada. Pode desligá-la em Matrículas → Configuração.' }];
+  return enviarEmail(para, 'Gescolar: nova turma criada · ' + nova['Nome'], emailGescolar(escNome, 'Nova turma criada', blocos), textoDeBlocos('Nova turma criada', blocos));
 }
 // resolve classe/curso a partir do pedido (ou da turma escolhida)
 async function alvoDe(escolaId, b) {
