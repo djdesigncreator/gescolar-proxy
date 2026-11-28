@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 5.29.0';
+const VERSAO = 'gescolar-proxy 6.0.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -90,7 +90,7 @@ app.use((req, res, next) => {
 
 // ---------- Bubble ----------
 async function pedido(url, method, body) {
-  if (!BUBBLE_BASE || !BUBBLE_TOKEN) throw new Error('BUBBLE_BASE ou BUBBLE_TOKEN em falta no container');
+  if (!BUBBLE_BASE || !BUBBLE_TOKEN) throw new Error('BUBBLE_BASE ou BUBBLE_TOKEN em falta no Render');
   const r = await fetch(url, {
     method,
     headers: { 'Authorization': 'Bearer ' + BUBBLE_TOKEN, 'Content-Type': 'application/json' },
@@ -115,29 +115,129 @@ const nomeTabela = t => NOME_TABELA[t] || t;
 // erro do Bubble ao ler uma lista: quase sempre é a tabela que não existe (404) ou um campo que falta (400)
 function erroTabela(tipo, e) {
   if (e && (e.status === 404 || e.status === 400)) {
-    const x = new Error('No Bubble falta a tabela «' + nomeTabela(tipo) + '» ou um campo dela. Detalhe: ' + String(e.bubble || e.message).slice(0, 160));
+    const x = new Error((SUPA ? 'A base de dados não conseguiu ler a tabela «' : 'No Bubble falta a tabela «') + nomeTabela(tipo) + (SUPA ? '». ' : '» ou um campo dela. ') + 'Detalhe: ' + String(e.bubble || e.message).slice(0, 160));
     x.publico = 400; x.tabela = nomeTabela(tipo); return x;
   }
   return e;
 }
-const workflow = (nome, body) => pedido(BUBBLE_WF + '/' + nome, 'POST', body);
-const obter = (tipo, id) => bubble('GET', '/' + tipo + '/' + encodeURIComponent(id)).then(d => d && d.response);
+const workflow = (nome, body) => SUPA ? contaLocal(nome, body) : pedido(BUBBLE_WF + '/' + nome, 'POST', body);
+const obter = (tipo, id) => SUPA ? rpc('gs_obter', { p_tipo: tipo, p_id: String(id || '') }).then(d => { if (!d) throw naoEncontrado(tipo, id); return d; })
+  : bubble('GET', '/' + tipo + '/' + encodeURIComponent(id)).then(d => d && d.response);
 // ao gravar, o Bubble recusa com 400 quando falta um campo ou o tipo não bate certo: dizer qual
 function erroGravar(tipo, e) {
   if (e && (e.status === 400 || e.status === 404)) {
-    const x = new Error('O Bubble não aceitou gravar na tabela «' + nomeTabela(tipo) + '». Falta criar um campo ou o tipo dele está diferente. Detalhe: ' + String(e.bubble || e.message).slice(0, 200));
+    const x = new Error((SUPA ? 'A base de dados não aceitou gravar na tabela «' + nomeTabela(tipo) + '». ' : 'O Bubble não aceitou gravar na tabela «' + nomeTabela(tipo) + '». Falta criar um campo ou o tipo dele está diferente. ') + 'Detalhe: ' + String(e.bubble || e.message).slice(0, 200));
     x.publico = 400; x.tabela = nomeTabela(tipo); return x;
   }
   return e;
 }
-const criar = (tipo, campos) => bubble('POST', '/' + tipo, campos).then(d => d && d.id, e => { throw erroGravar(tipo, e); });
-const mudar = (tipo, id, campos) => bubble('PATCH', '/' + tipo + '/' + encodeURIComponent(id), campos).catch(e => { throw erroGravar(tipo, e); });
-const apagar = (tipo, id) => bubble('DELETE', '/' + tipo + '/' + encodeURIComponent(id));
+const criar = (tipo, campos) => (SUPA ? rpc('gs_criar', { p_tipo: tipo, p_campos: campos || {} }) : bubble('POST', '/' + tipo, campos).then(d => d && d.id)).catch(e => { throw erroGravar(tipo, e); });
+const mudar = (tipo, id, campos) => (SUPA ? rpc('gs_mudar', { p_tipo: tipo, p_id: String(id || ''), p_campos: campos || {} }) : bubble('PATCH', '/' + tipo + '/' + encodeURIComponent(id), campos)).catch(e => { throw erroGravar(tipo, e); });
+const apagar = (tipo, id) => SUPA ? rpc('gs_apagar', { p_tipo: tipo, p_id: String(id || '') }) : bubble('DELETE', '/' + tipo + '/' + encodeURIComponent(id));
 async function procurar(tipo, filtros, limite) {
-  const q = '?constraints=' + encodeURIComponent(JSON.stringify(filtros || [])) + '&limit=' + (limite || 100);
-  let d; try { d = await bubble('GET', '/' + tipo + q); } catch (e) { throw erroTabela(tipo, e); }
-  return (d && d.response && d.response.results) || [];
+  return (await lerPagina(tipo, filtros, limite || 100, 0)).results || [];
 }
+// ============================================================
+//  BASE DE DADOS (v6.0): Supabase (Postgres) ou Bubble
+//  Render:
+//    SUPABASE_URL           https://<projecto>.supabase.co
+//    SUPABASE_SERVICE_KEY   chave service_role (Project Settings → API). NUNCA no código nem no site.
+//    DADOS                  supabase | bubble   (sem DADOS: supabase quando há SUPABASE_URL e não há BUBBLE_BASE)
+//    MIGRAR_CHAVE           (só durante a migração) texto secreto com 16+ caracteres para /migrar-bubble
+//  As funções gs_* estão no ficheiro gescolar-supabase.sql (SQL Editor do Supabase).
+//  O resto do servidor continua a usar obter / criar / mudar / apagar / procurar / procurarTodos, sem mudar.
+// ============================================================
+const SUPA_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPA_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY || '';
+const DADOS = (String(process.env.DADOS || '').toLowerCase() || (SUPA_URL && !BUBBLE_BASE ? 'supabase' : 'bubble')) === 'supabase' ? 'supabase' : 'bubble';
+const SUPA = DADOS === 'supabase';
+const DADOS_OK = SUPA ? !!(SUPA_URL && SUPA_KEY) : !!(BUBBLE_BASE && BUBBLE_TOKEN);
+async function rpc(fn, args) {
+  if (!SUPA_URL || !SUPA_KEY) throw new Error('SUPABASE_URL ou SUPABASE_SERVICE_KEY em falta no Render');
+  let r;
+  try {
+    r = await fetch(SUPA_URL + '/rest/v1/rpc/' + fn, { method: 'POST', signal: AbortSignal.timeout(60000),
+      headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(args || {}) });
+  } catch (e) { const x = new Error('Supabase sem resposta (' + fn + '): ' + e.message); x.status = 503; throw x; }
+  const t = await r.text(); let d = null; try { d = t ? JSON.parse(t) : null; } catch (e) { d = t; }
+  if (!r.ok) {
+    const msg = (d && (d.message || d.hint || d.details)) || t || ('HTTP ' + r.status);
+    const x = new Error('Supabase ' + fn + ': ' + msg); x.status = d && d.code === 'P0002' ? 404 : r.status; x.bubble = msg; throw x;
+  }
+  return d;
+}
+const naoEncontrado = (tipo, id) => Object.assign(new Error('GET /' + tipo + '/' + id + ': not found'), { status: 404, bubble: 'not found' });
+// uma página de resultados, no formato da Data API do Bubble: { results, remaining, cursor }
+async function lerPagina(tipo, filtros, limite, cursor, ordem, desc) {
+  if (SUPA) {
+    try { return await rpc('gs_procurar', { p_tipo: tipo, p_filtros: filtros || [], p_limite: limite || 100, p_cursor: cursor || 0, p_ordem: ordem || 'Created Date', p_desc: !!desc }); }
+    catch (e) { throw erroTabela(tipo, e); }
+  }
+  const q = '?constraints=' + encodeURIComponent(JSON.stringify(filtros || [])) + '&limit=' + (limite || 100) + (cursor ? '&cursor=' + cursor : '') +
+    (ordem ? '&sort_field=' + encodeURIComponent(ordem) + '&descending=' + (desc ? 'true' : 'false') : '');
+  let d; try { d = await bubble('GET', '/' + tipo + q); } catch (e) { throw erroTabela(tipo, e); }
+  return (d && d.response) || {};
+}
+// criação em lote: devolve a lista de ids (null quando a linha falhou)
+async function loteIds(tipo, lista) {
+  if (SUPA) {
+    const ids = [];
+    for (let i = 0; i < lista.length; i += 500) ids.push(...(await rpc('gs_criar_lote', { p_tipo: tipo, p_lista: lista.slice(i, i + 500) }).catch(e => { throw erroGravar(tipo, e); })));
+    return ids;
+  }
+  return null;
+}
+// ---------- contas (substitui os workflows signup / login / senha-temp / senha-mudar do Bubble) ----------
+function hashSenha(s) { const sal = crypto.randomBytes(16).toString('base64url'); return 'scrypt$' + sal + '$' + crypto.scryptSync(String(s), sal, 64).toString('base64url'); }
+function senhaCerta(s, guardado) {
+  const p = String(guardado || '').split('$'); if (p.length !== 3 || p[0] !== 'scrypt') return false;
+  const a = crypto.scryptSync(String(s), p[1], 64), b = Buffer.from(p[2], 'base64url');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+const erroConta = msg => Object.assign(new Error(msg), { status: 400, bubble: msg });
+async function contaLocal(nome, body, tokenUser) {
+  const email = String((body && body.email) || '').trim().toLowerCase();
+  const achaUser = async () => (await lerPagina('user', [{ key: 'email', constraint_type: 'equals', value: email }], 1)).results[0] || null;
+  if (nome === 'signup') {
+    if (!email || !body.password) throw erroConta('email e password obrigatórios');
+    if (await achaUser()) throw erroConta('This email is already in use');
+    const id = await criar('user', { 'email': email });
+    await rpc('gs_segredo_mudar', { p_tipo: 'user', p_id: id, p_segredo: hashSenha(body.password) });
+    return { status: 'success', response: { user_id: id } };
+  }
+  if (nome === 'login') {
+    const u = await achaUser();
+    const seg = u ? await rpc('gs_segredo', { p_tipo: 'user', p_id: u._id }) : null;
+    if (u && !seg) throw Object.assign(erroConta('Sem palavra-passe'), { semSenha: true });
+    if (!u || !senhaCerta(body.password, seg)) throw erroConta('Wrong email or password');
+    return { status: 'success', response: { user_id: u._id, token: assinar({ u: u._id, t: 'conta' }, 1 / 24), expires: 3600 } };
+  }
+  if (nome === 'senha-temp') {
+    const u = await achaUser(); if (!u) throw erroConta('Utilizador não encontrado');
+    const temp = crypto.randomBytes(12).toString('base64url');
+    await rpc('gs_segredo_mudar', { p_tipo: 'user', p_id: u._id, p_segredo: hashSenha(temp) });
+    return { status: 'success', response: { senha: temp } };
+  }
+  if (nome === 'senha-mudar') {
+    const s = verificar(tokenUser); if (!s || s.t !== 'conta') throw Object.assign(new Error('sessão inválida'), { status: 401 });
+    if (String((body && body.nova) || '').length < 8) throw erroConta('Palavra-passe curta');
+    await rpc('gs_segredo_mudar', { p_tipo: 'user', p_id: s.u, p_segredo: hashSenha(body.nova) });
+    return { status: 'success', response: {} };
+  }
+  if (nome === 'enviar-email') throw new Error('Sem Resend configurado (RESEND_KEY e MAIL_FROM no Render).');
+  throw new Error('Workflow desconhecido: ' + nome);
+}
+// ---------- ficheiros no Supabase Storage (bucket público «ficheiros»), quando o Bunny não está configurado ----------
+async function guardarFicheiroSupabase(nome, base64, tipoMime) {
+  const caminho = new Date().toISOString().slice(0, 7) + '/' + crypto.randomBytes(8).toString('hex') + '-' + String(nome || 'ficheiro').replace(/[^\w.\-]+/g, '_').slice(-80);
+  const ext = (caminho.match(/\.([a-z0-9]+)$/i) || [])[1] || '';
+  tipoMime = tipoMime || ({ pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', mp3: 'audio/mpeg', mp4: 'video/mp4', txt: 'text/plain' })[ext.toLowerCase()];
+  const r = await fetch(SUPA_URL + '/storage/v1/object/ficheiros/' + caminho, { method: 'POST',
+    headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY, 'Content-Type': tipoMime || 'application/octet-stream', 'x-upsert': 'true' }, body: Buffer.from(base64, 'base64') });
+  if (!r.ok) { const t = await r.text(); console.error('[supabase storage]', r.status, t.slice(0, 200)); throw pub('Não foi possível guardar o ficheiro (' + r.status + '). Tente outra vez.'); }
+  return SUPA_URL + '/storage/v1/object/public/ficheiros/' + caminho;
+}
+
 
 // ---------- sessões assinadas ----------
 const b64 = s => Buffer.from(s).toString('base64url');
@@ -242,7 +342,7 @@ async function abrirSessao(userId, pl) {
 
 // ============================================================
 app.get('/', (req, res) => {
-  res.json({ ok: true, versao: VERSAO, bubble: BUBBLE_BASE && BUBBLE_TOKEN ? 'configurado' : 'em falta', sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'em falta', mozpayment: (process.env.MOZ_EMAIL && process.env.MOZ_SENHA && process.env.MOZ_WALLET) ? 'configurado' : 'em falta', c2b: MOZ_C2B_MODO === 'checkout' ? 'checkout ' + MOZ_C2B_PATH : 'directo (antigo)', b2c: MOZ_B2C_MODO === 'payout' ? MOZ_PAYOUT_PATH : 'antigo', webhook: process.env.MOZ_WEBHOOK_KEY ? 'configurado' : 'em falta', pagamentos_escolas: PAGAMENTOS_ESCOLAS ? 'ligados (M-Pesa, e-Mola e cartão)' : 'desligados (só escolas com «Pagamentos Online»)', tecnico: 'competências QNQP', sms: (process.env.SMS_TOKEN && process.env.SMS_ORIGEM) ? 'configurado' : 'em falta', email: (RESEND_KEY && MAIL_FROM) ? 'resend' : 'bubble (workflow enviar-email)', ia: process.env.OPENAI_API_KEY ? 'configurado' : 'em falta', aulas_gravadas: STREAM_OK ? 'configurado' : 'em falta', aulas_ao_vivo: AGORA_OK ? 'configurado' : 'em falta', ficheiros: BUNNY_OK ? ('bunny' + (CDN_TOKEN_KEY ? ' com links que expiram' : ' SEM CDN_TOKEN_KEY')) : 'bubble', hora: new Date().toISOString() });
+  res.json({ ok: true, versao: VERSAO, dados: SUPA ? (DADOS_OK ? 'supabase' : 'supabase (falta SUPABASE_URL ou SUPABASE_SERVICE_KEY)') : 'bubble', bubble: BUBBLE_BASE && BUBBLE_TOKEN ? 'configurado' : 'em falta', migracao: MIGRACAO.estado, sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'em falta', mozpayment: (process.env.MOZ_EMAIL && process.env.MOZ_SENHA && process.env.MOZ_WALLET) ? 'configurado' : 'em falta', c2b: MOZ_C2B_MODO === 'checkout' ? 'checkout ' + MOZ_C2B_PATH : 'directo (antigo)', b2c: MOZ_B2C_MODO === 'payout' ? MOZ_PAYOUT_PATH : 'antigo', webhook: process.env.MOZ_WEBHOOK_KEY ? 'configurado' : 'em falta', pagamentos_escolas: PAGAMENTOS_ESCOLAS ? 'ligados (M-Pesa, e-Mola e cartão)' : 'desligados (só escolas com «Pagamentos Online»)', tecnico: 'competências QNQP', sms: (process.env.SMS_TOKEN && process.env.SMS_ORIGEM) ? 'configurado' : 'em falta', email: (RESEND_KEY && MAIL_FROM) ? 'resend' : (SUPA ? 'EM FALTA (RESEND_KEY)' : 'bubble (workflow enviar-email)'), ia: process.env.OPENAI_API_KEY ? 'configurado' : 'em falta', aulas_gravadas: STREAM_OK ? 'configurado' : 'em falta', aulas_ao_vivo: AGORA_OK ? 'configurado' : 'em falta', ficheiros: BUNNY_OK ? ('bunny' + (CDN_TOKEN_KEY ? ' com links que expiram' : ' SEM CDN_TOKEN_KEY')) : (SUPA ? 'supabase storage' : 'bubble'), hora: new Date().toISOString() });
 });
 
 // ============================================================
@@ -381,6 +481,7 @@ app.post('/login', async (req, res) => {
       const r = await workflow('login', { email, password });
       userId = r && r.response && r.response.user_id;
     } catch (e) {
+      if (e.semSenha) return erro(res, 401, 'O Gescolar mudou de sistema e, por segurança, cada conta cria uma nova palavra-passe. Clique em «Esqueci a palavra-passe» e siga os passos.');
       if (e.status === 400 || e.status === 401) return erro(res, 401, 'Email ou palavra-passe incorrectos.');
       throw e;
     }
@@ -420,9 +521,7 @@ const daEscola = (id) => [{ key: 'Escola', constraint_type: 'equals', value: id 
 async function procurarTodos(tipo, filtros, max) {
   const out = []; let cursor = 0; max = max || 2000;
   while (out.length < max) {
-    const q = '?constraints=' + encodeURIComponent(JSON.stringify(filtros || [])) + '&limit=100&cursor=' + cursor;
-    let d; try { d = await bubble('GET', '/' + tipo + q); } catch (e) { throw erroTabela(tipo, e); }
-    const r = (d && d.response) || {};
+    const r = await lerPagina(tipo, filtros, SUPA ? Math.min(1000, max - out.length) : 100, cursor);
     const lista = r.results || [];
     out.push(...lista);
     if (!r.remaining || !lista.length) break;
@@ -1342,6 +1441,7 @@ const MESES_NOME = ['', 'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junh
 
 // ---------- criação em lote (Bubble bulk) ----------
 async function criarEmLote(tipo, lista) {
+  if (SUPA) return (await loteIds(tipo, lista)).filter(Boolean).length;
   let criados = 0;
   for (let i = 0; i < lista.length; i += 500) {
     const fatia = lista.slice(i, i + 500);
@@ -3470,6 +3570,7 @@ app.post('/pl/transferencia-apagar', exigePlataforma, rota(async (req, res) => {
 // ============================================================
 function linkPagina(nome) { return PORTAL_URL.replace(/[^/]*$/, nome); }
 async function wfComo(nome, corpo, tokenUser) {
+  if (SUPA) return contaLocal(nome, corpo, tokenUser);
   const r = await fetch(BUBBLE_WF + '/' + nome, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tokenUser }, body: JSON.stringify(corpo || {}) });
   const t = await r.text(); let d = null; try { d = t ? JSON.parse(t) : null; } catch (e) { d = { raw: t }; }
   if (!r.ok) { const e = new Error(nome + ': ' + ((d && d.body && d.body.message) || (d && d.message) || t || r.status)); e.status = r.status; throw e; }
@@ -4369,7 +4470,7 @@ const LEMBRETES_HORA = Math.max(8, Math.min(21, Number(process.env.LEMBRETES_HOR
 const lembretesFeitos = new Set();   // protege contra envios repetidos se o campo Lembrete ainda não existir no Bubble
 let lembretesAgora = false;
 async function lembretesConducao() {
-  if (lembretesAgora || !BUBBLE_BASE || !BUBBLE_TOKEN) return;
+  if (lembretesAgora || !DADOS_OK) return;
   const h = new Date(Date.now() + 2 * 3600e3).getUTCHours();
   if (h < LEMBRETES_HORA || h >= 22) return;
   lembretesAgora = true;
@@ -5161,9 +5262,7 @@ async function mensagensDo(escola, chat, op) {
   const f = daEscola(escola).concat([{ key: 'Chat', constraint_type: 'equals', value: chat }]);
   if (op.depois) f.push({ key: 'Modified Date', constraint_type: 'greater than', value: op.depois });
   if (op.antes) f.push({ key: 'Created Date', constraint_type: 'less than', value: op.antes });
-  const q = '?constraints=' + encodeURIComponent(JSON.stringify(f)) + '&limit=' + (op.limite || 60) + '&sort_field=' + encodeURIComponent(op.depois ? 'Modified Date' : 'Created Date') + '&descending=' + (op.depois ? 'false' : 'true');
-  let d; try { d = await bubble('GET', '/mensagemchat' + q); } catch (e) { throw erroTabela('mensagemchat', e); }
-  const r = (d && d.response) || {};
+  const r = await lerPagina('mensagemchat', f, op.limite || 60, 0, op.depois ? 'Modified Date' : 'Created Date', !op.depois);
   const l = r.results || [];
   return { lista: l.sort((x, y) => String(x['Created Date']).localeCompare(String(y['Created Date']))), mais: !op.depois && !!r.remaining };
 }
@@ -5203,7 +5302,8 @@ function linkFicheiro(guardado) {
   const token = crypto.createHash('sha256').update(CDN_TOKEN_KEY + path + expira).digest('base64').replace(/\n/g, '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
   return base + '?token=' + token + '&expires=' + expira;
 }
-async function guardarFicheiroBubble(nome, base64) {
+async function guardarFicheiroBubble(nome, base64, tipoMime) {
+  if (SUPA) return guardarFicheiroSupabase(nome, base64, tipoMime);
   if (!BUBBLE_UPLOAD || !BUBBLE_TOKEN) throw pub('O servidor ainda não está configurado (BUBBLE_BASE).');
   const r = await fetch(BUBBLE_UPLOAD, { method: 'POST', headers: { 'Authorization': 'Bearer ' + BUBBLE_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: nome, contents: base64, private: false }) });
   const t = (await r.text()).trim();
@@ -5337,6 +5437,7 @@ app.post('/chat/apagar', exigeChat, rota(async (req, res) => {
 //  linha a linha), depois sem testar para gravar. Os encarregados são reutilizados pelo telemóvel ou criados.
 // ============================================================
 async function criarEmLoteIds(tipo, lista) {
+  if (SUPA) return loteIds(tipo, lista);
   const ids = [];
   for (let i = 0; i < lista.length; i += 200) {
     const fatia = lista.slice(i, i + 200);
@@ -5623,7 +5724,7 @@ async function propinasEmAberto(escolaId) {
 }
 let cobrancasDia = '', cobrancasAgora = false;
 async function cobrancasAutomaticas() {
-  if (cobrancasAgora || !BUBBLE_BASE || !BUBBLE_TOKEN || !SMS_TOKEN) return;
+  if (cobrancasAgora || !DADOS_OK || !SMS_TOKEN) return;
   const agora = new Date(Date.now() + 2 * 3600e3), hoje = agora.toISOString().slice(0, 10);
   if (agora.getUTCHours() < COBRANCA_HORA || cobrancasDia === hoje) return;
   cobrancasAgora = true;
@@ -5951,5 +6052,66 @@ app.post('/aovivo/token-falar', exigeChat, rota(async (req, res) => {
   res.json({ ok: true, token: agoraToken(l['Canal'] || 'gs_' + l._id, uid, true, LIVE_HORAS * 3600) });
 }));
 
+// ============================================================
+//  MIGRAÇÃO BUBBLE → SUPABASE (v6.0)
+//  Precisa, no Render, ao mesmo tempo: BUBBLE_BASE + BUBBLE_TOKEN (para ler) e SUPABASE_URL + SUPABASE_SERVICE_KEY (para gravar)
+//  e MIGRAR_CHAVE (16+ caracteres). Pode correr-se várias vezes: cada registo é gravado com o mesmo id e as mesmas datas.
+//  POST /migrar-bubble  { chave }   → começa (corre em fundo)
+//  POST /migrar-estado  { chave }   → progresso, por tabela
+//  As palavras-passe não saem do Bubble: cada pessoa da Direcção/Secretaria define uma nova em «Recuperar palavra-passe».
+// ============================================================
+const TABELAS_MIGRAR = ['escola', 'user', 'curso', 'turma', 'disciplina', 'professor', 'encarregado', 'estudante', 'propina', 'pagamento', 'subscricao', 'transferencia', 'recargasms',
+  'horario', 'chamada', 'falta', 'pauta', 'comunicado', 'linkinscricao', 'inscricaoonline', 'diarioentrada', 'autorizadorecolha', 'chatturma', 'mensagemchat', 'planoaula', 'aulavideo', 'aulaaovivo',
+  'cursoconducao', 'inscricaoconducao', 'viatura', 'aulapratica', 'exameconducao', 'aulateorica', 'perguntacodigo', 'testecodigo', 'licaocodigo'];
+const MIGRACAO = { estado: 'parada', inicio: null, fim: null, tabelas: {}, erro: null };
+function chaveMigrarOk(c) {
+  const k = process.env.MIGRAR_CHAVE || '';
+  return k.length >= 16 && typeof c === 'string' && c.length === k.length && crypto.timingSafeEqual(Buffer.from(c), Buffer.from(k));
+}
+function paraSupabase(tipo, x) {
+  const o = Object.assign({}, x);
+  if (tipo === 'user') { o.email = emailDoUser(x).toLowerCase(); delete o.authentication; delete o.user_signed_up; }
+  return o;
+}
+async function migrarTudo() {
+  MIGRACAO.estado = 'a correr'; MIGRACAO.inicio = new Date().toISOString(); MIGRACAO.fim = null; MIGRACAO.erro = null; MIGRACAO.tabelas = {};
+  try {
+    for (const tipo of TABELAS_MIGRAR) {
+      const t = MIGRACAO.tabelas[tipo] = { lidos: 0, gravados: 0, estado: 'a ler' };
+      let cursor = 0;
+      try {
+        for (;;) {
+          const d = await pedido(BUBBLE_BASE + '/' + tipo + '?limit=100&cursor=' + cursor + '&sort_field=Created%20Date&descending=false', 'GET');
+          const r = (d && d.response) || {}, lista = r.results || [];
+          if (!lista.length) break;
+          t.lidos += lista.length;
+          t.gravados += await rpc('gs_importar', { p_tipo: tipo, p_lista: lista.map(x => paraSupabase(tipo, x)) });
+          cursor += lista.length;
+          if (!r.remaining) break;
+        }
+        t.estado = 'feita';
+      } catch (e) {
+        if (e.status === 404 || e.status === 400) { t.estado = 'não existe no Bubble'; continue; }
+        t.estado = 'erro'; t.erro = String(e.message).slice(0, 300); throw e;
+      }
+      try { t.no_supabase = await rpc('gs_contar', { p_tipo: tipo }); } catch (e) {}
+    }
+    MIGRACAO.estado = 'concluída';
+  } catch (e) { MIGRACAO.estado = 'erro'; MIGRACAO.erro = String(e.message).slice(0, 300); console.error('[migrar]', e.message); }
+  MIGRACAO.fim = new Date().toISOString();
+}
+app.post('/migrar-bubble', (req, res) => {
+  if (!chaveMigrarOk((req.body || {}).chave)) return erro(res, 403, 'Chave de migração errada ou MIGRAR_CHAVE em falta no Render.');
+  if (!BUBBLE_BASE || !BUBBLE_TOKEN) return erro(res, 400, 'Para migrar, o Render precisa ainda de BUBBLE_BASE e BUBBLE_TOKEN.');
+  if (!SUPA_URL || !SUPA_KEY) return erro(res, 400, 'Falta SUPABASE_URL ou SUPABASE_SERVICE_KEY no Render.');
+  if (MIGRACAO.estado === 'a correr') return res.json({ ok: true, ja: true, migracao: MIGRACAO });
+  migrarTudo();
+  res.json({ ok: true, migracao: MIGRACAO });
+});
+app.post('/migrar-estado', (req, res) => {
+  if (!chaveMigrarOk((req.body || {}).chave)) return erro(res, 403, 'Chave de migração errada.');
+  res.json({ ok: true, dados: DADOS, migracao: MIGRACAO });
+});
+
 app.use((req, res) => erro(res, 404, 'Rota não encontrada.'));
-app.listen(PORT, () => console.log(VERSAO + ' a ouvir na porta ' + PORT));
+app.listen(PORT, () => console.log(VERSAO + ' (' + DADOS + ') a ouvir na porta ' + PORT));
