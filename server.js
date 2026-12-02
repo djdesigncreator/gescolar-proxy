@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.3.0';
+const VERSAO = 'gescolar-proxy 6.5.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -1326,6 +1326,9 @@ const MOZ_SENHA = process.env.MOZ_SENHA || '';
 const MOZ_WALLET = process.env.MOZ_WALLET || '';
 const MOZ_CARD_PATH = (process.env.MOZ_CARD_PATH || 'payment').replace(/^\/+/, '');
 const MOZ_WEBHOOK_KEY = process.env.MOZ_WEBHOOK_KEY || '';
+// v6.3.1: endereço para onde o checkout (PaySuite) devolve a pessoa depois de pagar. Vai em todos os pedidos de pagamento como return_url.
+//   MOZ_RETURN_URL (opcional) · por defeito https://gescolar.co.mz/pago.html · tem de ser um endereço completo com https://
+const MOZ_RETURN_URL = (() => { const v = String(process.env.MOZ_RETURN_URL || '').trim(); try { const u = new URL(v); if (/^https?:$/.test(u.protocol)) return u.href; } catch (e) {} return 'https://gescolar.co.mz/pago.html'; })();
 const MOZ_MIN = 10;   // a MozPayment não aceita pagamentos abaixo de 10 MT
 const MOZ_NUM_258 = /^(1|sim|true|258)$/i.test(String(process.env.MOZ_NUMERO_258 || '').trim());   // 1 = enviar 25884xxxxxxx; vazio = 84xxxxxxx
 const numMoz = n9 => (MOZ_NUM_258 ? '258' : '') + n9;
@@ -1439,6 +1442,7 @@ async function mozLogin(forcar) {
   return MOZ_TOKEN;
 }
 async function mozPedido(caminho, corpo) {
+  if ([MOZ_CARD_PATH, MOZ_C2B_PATH, 'payment', 'bankpayment'].includes(caminho) && !corpo.return_url) corpo = Object.assign({}, corpo, { return_url: MOZ_RETURN_URL });
   for (let tentativa = 0; tentativa < 2; tentativa++) {
     const token = await mozLogin(tentativa > 0);
     console.log('[moz] ' + caminho + ' a pedir… ' + JSON.stringify(Object.assign({}, corpo, { wallet: corpo.wallet ? '…' : undefined, carteira: corpo.carteira ? '…' : undefined })));
@@ -1884,10 +1888,17 @@ app.post('/pagar', exigeDireccao, rota(cobrarOnline));
 
 app.post('/pagar-balcao', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {};
+  // v6.5 (modo offline): o mesmo registo pode chegar duas vezes (rede a cair a meio). «idem» identifica-o e evita cobrar em duplicado.
+  //   Campos novos e opcionais no Pagamento: Idem (text) · Recibo Provisorio (text, o código dado ao encarregado quando não havia internet)
+  const idem = /^[A-Za-z0-9_-]{8,60}$/.test(String(b.idem || '')) ? String(b.idem) : '', prov = txt(b.provisorio, 30);
+  if (idem) {
+    const ja = (await procurar('pagamento', daEscola(req.escola).concat([{ key: 'Idem', constraint_type: 'equals', value: idem }]), 1))[0];
+    if (ja) return res.json({ ok: true, pagamento: ja._id, estado: ja['Estado'] || 'pago', documento: ja['Documento'] || '', total: ja['Valor'] || 0, repetido: true });
+  }
   const { ps, total, multa } = await prepararCobranca(req, b.propinas);
-  const pagId = await criar('pagamento', { 'Escola': req.escola, 'Estudante': ps[0].p['Estudante'] || undefined, 'Encarregado': ps[0].p['Encarregado'] || undefined,
+  const pagId = await criar('pagamento', Object.assign(idem ? { 'Idem': idem } : {}, prov ? { 'Recibo Provisorio': prov } : {}, { 'Escola': req.escola, 'Estudante': ps[0].p['Estudante'] || undefined, 'Encarregado': ps[0].p['Encarregado'] || undefined,
     'Propinas': ps.map(x => x.p._id), 'Metodo': 'balcao', 'Valor': total, 'Multa Incluida': multa, 'Estado': 'pendente', 'Recebido Por': req.sessao.u,
-    'Referencia': 'CX-' + Date.now().toString(36).toUpperCase() });
+    'Referencia': 'CX-' + Date.now().toString(36).toUpperCase() }));
   const pag = await obter('pagamento', pagId);
   const documento = await aplicarPago(pag, { 'Transacao': 'numerario' });
   res.json({ ok: true, pagamento: pagId, estado: 'pago', documento, total });
@@ -6394,3 +6405,4 @@ app.post('/migrar-estado', (req, res) => {
 
 app.use((req, res) => erro(res, 404, 'Rota não encontrada.'));
 app.listen(PORT, () => console.log(VERSAO + ' (' + DADOS + ') a ouvir na porta ' + PORT));
+
