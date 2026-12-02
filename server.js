@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.2.0';
+const VERSAO = 'gescolar-proxy 6.3.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -322,7 +322,7 @@ async function resumoEscola(id) {
   return {
     id: e._id, nome: e['Nome'], subdominio: e['Subdominio'], estado: e['Estado'], plano: e['Plano'],
     niveis: (e['Niveis'] || []).map(n => CODIGO_NIVEL[n] || n), ano: e['Ano Lectivo'], teste_ate: e['Teste Ate'] || null, valida_ate: e['Valida Ate'] || null,
-    situacao: situacaoEscola(e), sms: creditosDe(e), pagamentos_online: pagamentosOnline(e), ano_matricula: e['Ano Matricula'] || e['Ano Lectivo'] || '',
+    situacao: situacaoEscola(e), sms: creditosDe(e), pagamentos_online: pagamentosOnline(e), ano_matricula: e['Ano Matricula'] || e['Ano Lectivo'] || '', modelo_tecnico: modeloTecnico(e),
     regras: { dia_limite: e['Dia Limite'], multa: e['Multa Percent'], multa_max: e['Multa Max'], aprovacao: e['Nota Aprovacao'], dispensa: e['Nota Dispensa'], formula: e['Formula Media'], admissao: e['Nota Admissao'], peso_exame: e['Peso Exame'] }
   };
 }
@@ -603,8 +603,15 @@ const cursoEnsinoOut = c => ({ id: c._id, nome: c['Nome'] || '', sigla: c['Sigla
 app.post('/ensino-cursos', exigeDireccao, rota(async (req, res) => {
   const f = daEscola(req.escola);
   const [cs, ts] = await Promise.all([procurarTodos('curso', f).catch(() => []), procurarTodos('turma', f)]);
-  res.json({ ok: true, estrutura: ESTRUTURA, cursos: cs.filter(c => c['Activo'] !== false).map(c => Object.assign(cursoEnsinoOut(c), { turmas: ts.filter(t => t['Activa'] !== false && t['Curso'] === c._id).length }))
+  res.json({ ok: true, estrutura: ESTRUTURA, modelo_tecnico: modeloTecnico(await obter('escola', req.escola).catch(() => null)), cursos: cs.filter(c => c['Activo'] !== false).map(c => Object.assign(cursoEnsinoOut(c), { turmas: ts.filter(t => t['Activa'] !== false && t['Curso'] === c._id).length }))
     .sort((a, b) => a.nome.localeCompare(b.nome, 'pt')) });
+}));
+app.post('/ensino-modelo-guardar', exigeSoDireccao, rota(async (req, res) => {
+  const escola = await resumoEscola(req.escola);
+  if (!escola || !escola.niveis.includes('TEC')) return erro(res, 400, 'Esta opção é só para instituições do ensino técnico-profissional.');
+  const m = String((req.body || {}).modelo || '') === 'disciplinas' ? 'disciplinas' : 'modulos';
+  await mudar('escola', req.escola, { 'Modelo Tecnico': m });
+  res.json({ ok: true, modelo_tecnico: m });
 }));
 app.post('/ensino-curso-guardar', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {}, nivel = String(b.nivel || '').toUpperCase(), nome = txt(b.nome, 100);
@@ -621,7 +628,11 @@ app.post('/ensino-curso-guardar', exigeDireccao, rota(async (req, res) => {
   let id = b.id ? String(b.id) : null;
   // v5.29: técnico → avaliação por competências (QNQP) ou clássica 0–20 (frequência e exame). Campo «Avaliacao» só se grava quando é «classica» ou já existia.
   const cAntigo = id ? await daMinhaEscola('curso', id, req.escola) : null;
-  if (nivel === 'TEC' && (b.avaliacao === 'classica' || (cAntigo && cAntigo['Avaliacao']))) campos['Avaliacao'] = b.avaliacao === 'classica' ? 'classica' : 'competencias';
+  // v6.3: sem escolha explícita, o curso novo herda o modelo da instituição; o curso que já existe mantém o seu
+  if (nivel === 'TEC') {
+    const pedido = ['classica', 'competencias'].includes(b.avaliacao) ? b.avaliacao : null;
+    campos['Avaliacao'] = pedido || (cAntigo ? avaliacaoCurso(cAntigo) : (escola && escola.modelo_tecnico === 'disciplinas' ? 'classica' : 'competencias'));
+  }
   if (id) {
     const ts = await procurarTodos('turma', [{ key: 'Escola', constraint_type: 'equals', value: req.escola }, { key: 'Curso', constraint_type: 'equals', value: id }]);
     const maior = Math.max(0, ...ts.filter(t => t['Activa'] !== false).map(t => Number(t['Ano Curso'] || 0)));
@@ -748,7 +759,7 @@ app.post('/disciplina-guardar', exigeDireccao, rota(async (req, res) => {
   if (CLASSES[nivel]) campos['Classes'] = Array.isArray(b.classes) ? [...new Set(b.classes.map(String))].filter(c => CLASSES[nivel].includes(c)) : [];
   if (nivel === 'TEC' || nivel === 'SUP') {
     const c = await daMinhaEscola('curso', String(b.curso || ''), req.escola).catch(() => null);
-    if (!c || c['Activo'] === false || c['Nivel'] !== NIVEIS[nivel]) return erro(res, 400, nivel === 'TEC' ? 'Escolha o curso deste módulo.' : 'Escolha o curso desta cadeira.');
+    if (!c || c['Activo'] === false || c['Nivel'] !== NIVEIS[nivel]) return erro(res, 400, nivel === 'TEC' ? 'Escolha o curso.' : 'Escolha o curso desta cadeira.');
     const ano = Math.round(num(b.ano, 0)), dur = Number(c['Duracao'] || 1);
     if (ano < 1 || ano > dur) return erro(res, 400, 'Escolha o ano (1 a ' + dur + ').');
     campos['Curso'] = c._id; campos['Ano Curso'] = ano;
@@ -1285,9 +1296,9 @@ app.post('/relatorio', exigeDireccao, rota(async (req, res) => {
     const l = activos.filter(e => e['Curso'] && nvT(T[e['Turma']]) === 'TEC').sort((a, c) => String(a['Nome']).localeCompare(String(c['Nome']), 'pt'));
     const cache = {}, linhas = [];
     for (const e of l) { const pc = await percursoTecnico(req.escola, e, cache); if (!pc) continue; const r = pc.resumo;
-      linhas.push([e['Numero'] || '', e['Nome'] || '', (T[e['Turma']] || {})['Nome'] || '', pc.curso.nome + ' (' + pc.curso.grau + ')', r.competentes + ' / ' + r.modulos, r.creditos + ' / ' + r.creditos_total, pc.estagio_nome, r.media == null ? '—' : r.media, r.apto ? 'Apto' : 'Faltam ' + r.faltam + ' módulo(s)' + (r.estagio_ok ? '' : ' e o estágio')]); }
+      linhas.push([e['Numero'] || '', e['Nome'] || '', (T[e['Turma']] || {})['Nome'] || '', pc.curso.nome + ' (' + pc.curso.grau + ')', r.competentes + ' / ' + r.modulos, r.creditos + ' / ' + r.creditos_total, pc.estagio_nome, r.media == null ? '—' : r.media, r.apto ? 'Apto' : 'Faltam ' + r.faltam + (pc.curso.avaliacao === 'classica' ? ' disciplina(s)' : ' módulo(s)') + (r.estagio_ok ? '' : ' e o estágio')]); }
     out.titulo = 'Certificação · ensino técnico-profissional · ' + ano;
-    out.colunas = ['Número', 'Nome', 'Turma', 'Curso', 'Módulos competentes', 'Créditos', 'Estágio', 'Classificação', 'Situação'];
+    out.colunas = ['Número', 'Nome', 'Turma', 'Curso', 'Módulos ou disciplinas concluídos', 'Créditos', 'Estágio', 'Classificação', 'Situação'];
     out.linhas = linhas;
     out.resumo = [['Formandos', linhas.length], ['Aptos à certificação', linhas.filter(x => x[8] === 'Apto').length], ['Estágio concluído', linhas.filter(x => x[6] === ESTADOS_ESTAGIO.concluido).length], ['1 crédito', '10 horas (QNQP)']];
   } else return erro(res, 400, 'Escolha o tipo de relatório.');
@@ -1305,11 +1316,11 @@ const NIVEIS_NOME = { ESC: 'Escolinha', PRI: 'Ensino Primário', SEC: 'Ensino Se
 //  Variáveis:
 //    MOZ_EMAIL, MOZ_SENHA      conta MozPayment (nunca no código)
 //    MOZ_WALLET                carteira que recebe tudo
-//    MOZ_BASE                  https://mozpayment.co.mz/api/1.1/wf   (por defeito)
+//    MOZ_BASE                  https://paymoznow.bubbleapps.io/api/1.1/wf   (por defeito)
 //    MOZ_CARD_PATH             caminho do cartão: payment (por defeito) ou bankpayment
 //    MOZ_WEBHOOK_KEY           chave que faz parte do URL do webhook
 // ============================================================
-const MOZ_BASE = (process.env.MOZ_BASE || 'https://mozpayment.co.mz/api/1.1/wf').replace(/\/+$/, '');
+const MOZ_BASE = (process.env.MOZ_BASE || 'https://paymoznow.bubbleapps.io/api/1.1/wf').replace(/\/+$/, '');
 const MOZ_EMAIL = process.env.MOZ_EMAIL || '';
 const MOZ_SENHA = process.env.MOZ_SENHA || '';
 const MOZ_WALLET = process.env.MOZ_WALLET || '';
@@ -2485,6 +2496,10 @@ function PAUTA_COMP(disc) {
   return { modo: 'competencias', ras, notas: {} };
 }
 const avaliacaoCurso = c => (c && String(c['Avaliacao'] || '').toLowerCase() === 'classica') ? 'classica' : 'competencias';
+// v6.3: modelo da instituição técnica — «modulos» (competências, QNQP/ANEP, por defeito) ou «disciplinas» (notas 0–20, planos antigos).
+// É só o valor por defeito dos cursos NOVOS; cada curso guarda a sua própria «Avaliacao». Campo novo e opcional: Escola → Modelo Tecnico.
+const modeloTecnico = e => (e && String(e['Modelo Tecnico'] || '').toLowerCase() === 'disciplinas') ? 'disciplinas' : 'modulos';
+const ESTADOS_CLASSICA = { sem: 'Sem avaliação', curso: 'Em curso', recuperacao: 'Em recuperação', anc: 'Reprovado', competente: 'Aprovado' };
 async function ehCOMP(t) {
   if (!t || !(t['Nivel'] === NIVEIS.TEC || t['Nivel'] === 'TEC')) return false;
   if (!t['Curso']) return true;
@@ -2576,7 +2591,7 @@ async function percursoTecnico(escola, est, cache) {
     const tipo = d['Tipo'] || 'Vocacional';
     if (tipo === 'Estágio' && best.estado === 'sem' && estagio.estado === 'concluido') best = { estado: 'competente', nota: estagio.nota };
     return { id: d._id, codigo: d['Codigo'] || '', nome: d['Nome'] || '', tipo, ano: Number(d['Ano Curso'] || 0) || null, horas: Number(d['Horas'] || 0), creditos: creditosModulo(d),
-      estado: best.estado, estado_nome: ESTADOS_COMP[best.estado], nota: best.nota == null ? null : best.nota, periodo, publicado };
+      estado: best.estado, estado_nome: (classica ? ESTADOS_CLASSICA : ESTADOS_COMP)[best.estado], nota: best.nota == null ? null : best.nota, periodo, publicado };
   });
   const feitos = modulos.filter(m => m.estado === 'competente');
   const estagioOk = estagio.estado === 'concluido';
@@ -5206,7 +5221,7 @@ const LEV_MIN = Math.max(1, Number(process.env.LEVANTAMENTO_MIN || 100));
 const CANAIS = { mpesa: 'M-Pesa', emola: 'e-Mola', cartao: 'Visa / Mastercard' };
 // v5.21.2: os endpoints de levantamento podem ser mudados no Render sem mexer no código.
 //   MOZ_B2C_MPESA (por defeito b2c-mpesa-imale) · MOZ_B2C_EMOLA (por defeito b2c-emola-imale)
-//   Aceita só o nome (b2c-mpesa-novo) ou o endereço completo (https://mozpayment.co.mz/api/1.1/wf/b2c-mpesa-novo).
+//   Aceita só o nome (b2c-mpesa-novo) ou o endereço completo (https://paymoznow.bubbleapps.io/api/1.1/wf/b2c-mpesa-novo).
 const caminhoB2C = (v, padrao) => String(v || padrao).trim().replace(/^https?:\/\/[^]*?\/wf\//i, '').replace(/^\/+|\/+$/g, '') || padrao;
 const B2C = { mpesa: caminhoB2C(process.env.MOZ_B2C_MPESA, 'b2c-mpesa-imale'), emola: caminhoB2C(process.env.MOZ_B2C_EMOLA, 'b2c-emola-imale') };
 const levando = new Set();   // uma operação de cada vez por escola
