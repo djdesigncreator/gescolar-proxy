@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.6.1';
+const VERSAO = 'gescolar-proxy 6.7.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -850,6 +850,34 @@ app.post('/estudantes', exigeDireccao, rota(async (req, res) => {
   const filtros = turma ? f.concat([{ key: 'Turma', constraint_type: 'equals', value: String(turma) }]) : f;
   const [est, encs] = await Promise.all([procurarTodos('estudante', filtros), procurarTodos('encarregado', f)]);
   res.json({ ok: true, estudantes: est.filter(e => (e['Estado'] || 'activo') !== 'apagado').map(e => estOut(e, encs)).sort((a, b) => a.nome.localeCompare(b.nome, 'pt')) });
+}));
+// v6.7 · ficha do estudante: tudo o que a escola sabe sobre ele, num só pedido (dados, matrícula, encarregado, documentos, contas, faltas e notas publicadas)
+app.post('/estudante-ficha', exigeDireccao, rota(async (req, res) => {
+  const e = await daMinhaEscola('estudante', String((req.body || {}).id || ''), req.escola);
+  const fE = [{ key: 'Escola', constraint_type: 'equals', value: req.escola }, { key: 'Estudante', constraint_type: 'equals', value: e._id }];
+  const cache = {};
+  const [escola, t, en, props, pags, faltas, notas] = await Promise.all([
+    resumoEscola(req.escola), e['Turma'] ? obter('turma', e['Turma']).catch(() => null) : null, e['Encarregado'] ? obter('encarregado', e['Encarregado']).catch(() => null) : null,
+    procurarTodos('propina', fE, 600).catch(() => []), procurarTodos('pagamento', fE, 600).catch(() => []),
+    faltasDoEstudante(req.escola, e._id, cache).catch(() => []), notasDoEstudante(req.escola, e, cache).catch(() => [])]);
+  const curso = e['Curso'] ? await obter('curso', e['Curso']).catch(() => null) : null;
+  const regras = (escola && escola.regras) || {}, nivel = t ? (CODIGO_NIVEL[t['Nivel']] || t['Nivel'] || '') : '';
+  const ps = props.filter(p => p['Estado'] !== 'anulada').map(p => ({ id: p._id, mes: p['Mes'], descricao: p['Descricao'] || '', tipo: p['Tipo'] || 'propina', vencimento: p['Vencimento'] || null, pago_em: p['Pago Em'] || null, ...calcPropina(p, regras) }))
+    .sort((a, b) => String(a.vencimento || '').localeCompare(String(b.vencimento || '')));
+  const docs = docsOut(lerJSON(e['Documentos'], {}));
+  const cont = { F: 0, A: 0, J: 0 }; faltas.forEach(x => { if (cont[x.tipo] !== undefined) cont[x.tipo]++; });
+  res.json({ ok: true,
+    estudante: { id: e._id, nome: e['Nome'] || '', numero: e['Numero'] || '', sexo: e['Sexo'] || '', nascimento: e['Data Nascimento'] || null, telefone: e['Telefone'] || '', saude: e['Saude Notas'] || '',
+      estado: e['Estado'] || 'activo', motivo_saida: e['Motivo Saida'] || '', repetente: e['Repetente'] === true, acrescimo: Number(e['Acrescimo Mensal'] || 0) },
+    matricula: { ano_lectivo: e['Ano Lectivo'] || '', data: e['Data Matricula'] || null, tipo: e['Tipo Matricula'] || 'nova', origem: e['Origem'] || 'balcao', escola_anterior: e['Escola Anterior'] || '',
+      nivel, turma: t ? { id: t._id, nome: t['Nome'] || '', turno: t['Turno'] || '', sala: t['Sala'] || '' } : null,
+      classe: curso ? '' : (e['Classe'] || (t && t['Classe']) || ''), curso: curso ? { id: curso._id, nome: curso['Nome'] || '', grau: curso['Grau'] || '', periodo: periodoCurso(curso, Number(e['Ano Curso'] || (t && t['Ano Curso']) || 1)), duracao: regimeCurso(curso) === 'curto' ? ((duracaoCurta(curso) || {}).texto || '') : '' } : null },
+    encarregado: en ? { nome: en['Nome'] || '', telefone: en['Telefone'] || '', email: en['Email'] || '', parentesco: en['Parentesco'] || '', recebe_sms: en['Recebe SMS'] !== false } : null,
+    documentos: { completos: e['Docs Completos'] === undefined ? null : !!e['Docs Completos'], lista: Object.entries(docs).map(([nome, d]) => Object.assign({ nome }, d)) },
+    contas: { propinas: ps, pago: ps.filter(p => p.estado === 'paga').reduce((a, p) => a + p.total, 0), divida: ps.filter(p => p.estado === 'atrasada').reduce((a, p) => a + p.total, 0), por_vencer: ps.filter(p => p.estado === 'aberta').reduce((a, p) => a + p.total, 0),
+      pagamentos: pags.filter(p => p['Estado'] === 'pago').map(p => ({ id: p._id, documento: p['Documento'] || '', data: p['Pago Em'] || null, metodo: p['Metodo'] || '', valor: Number(p['Valor'] || 0), provisorio: p['Recibo Provisorio'] || '' })).sort((a, b) => String(b.data || '').localeCompare(String(a.data || ''))) },
+    assiduidade: { faltas: cont.F, atrasos: cont.A, justificadas: cont.J, ultimas: faltas.slice(0, 20) },
+    notas, tecnico: nivel === 'TEC' && !!curso });
 }));
 // matrícula partilhada: Direcção (/matricular) e inscrições online aprovadas
 function pub(msg) { const e = new Error(msg); e.publico = 400; return e; }
