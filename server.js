@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.10.0';
+const VERSAO = 'gescolar-proxy 6.11.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -412,8 +412,13 @@ async function resumoEscola(id) {
     id: e._id, nome: e['Nome'], subdominio: e['Subdominio'], estado: e['Estado'], plano: e['Plano'],
     niveis: (e['Niveis'] || []).map(n => CODIGO_NIVEL[n] || n), ano: e['Ano Lectivo'], teste_ate: e['Teste Ate'] || null, valida_ate: e['Valida Ate'] || null,
     situacao: situacaoEscola(e), sms: creditosDe(e), pagamentos_online: pagamentosOnline(e), ano_matricula: e['Ano Matricula'] || e['Ano Lectivo'] || '', modelo_tecnico: modeloTecnico(e),
-    regras: { dia_limite: e['Dia Limite'], multa: e['Multa Percent'], multa_max: e['Multa Max'], multa_tipo: e['Multa Tipo'] === 'fixo' ? 'fixo' : 'percent', multa_valor: Number(e['Multa Valor'] || 0), multa_valor_max: Number(e['Multa Valor Max'] || 0), multa_modo: e['Multa Modo'] === 'unica' ? 'unica' : 'mes', aprovacao: e['Nota Aprovacao'], dispensa: e['Nota Dispensa'], formula: e['Formula Media'], admissao: e['Nota Admissao'], peso_exame: e['Peso Exame'] }
+    regras: { dia_limite: e['Dia Limite'], multa: e['Multa Percent'], multa_max: e['Multa Max'], multa_tipo: ['fixo', 'niveis', 'nenhuma'].includes(e['Multa Tipo']) ? e['Multa Tipo'] : 'percent', multa_niveis: niveisMulta(e['Multa Niveis']), dia_inicio: Math.min(28, Math.max(1, Number(e['Dia Inicio'] || 1))), multa_valor: Number(e['Multa Valor'] || 0), multa_valor_max: Number(e['Multa Valor Max'] || 0), multa_modo: e['Multa Modo'] === 'unica' ? 'unica' : 'mes', aprovacao: e['Nota Aprovacao'], dispensa: e['Nota Dispensa'], formula: e['Formula Media'], admissao: e['Nota Admissao'], peso_exame: e['Peso Exame'] }
   };
+}
+// v6.11 · multas progressivas: até 5 níveis { dias de atraso → valor em MT }. Vale o nível mais alto já atingido (não somam).
+function niveisMulta(v) {
+  const l = Array.isArray(v) ? v : lerJSON(v, []);
+  return (Array.isArray(l) ? l : []).map(x => ({ dias: Math.round(Number(x && x.dias)), valor: Math.round(Number(x && x.valor)) })).filter(x => x.dias >= 1 && x.dias <= 365 && x.valor >= 1).sort((a, c) => a.dias - c.dias).slice(0, 5);
 }
 const PLATAFORMA_EMAILS = (process.env.PLATAFORMA_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
 async function abrirSessao(userId, pl) {
@@ -1010,6 +1015,46 @@ const DOCS_MATRICULA = {
   'TRANSF': [DOC('Guia ou declaração de transferência'), DOC('Processo individual do aluno'), DOC('Pautas ou boletins da escola de proveniência')]
 };
 const TIPOS_MAT = { nova: 'Nova matrícula', renovacao: 'Renovação', transferencia: 'Transferência' };
+// v6.11 · taxas de inscrição e de matrícula, por escola. Cada uma liga-se, tem valor e pode ser obrigatória para concluir a matrícula.
+//   Escola → Taxa Inscricao Activa (yes/no) · Taxa Inscricao Valor (number) · Taxa Inscricao Obrigatoria (yes/no) · o mesmo com «Matricula»
+function taxasEscola(e) {
+  const um = k => { const valor = Math.max(0, Math.round(Number((e && e['Taxa ' + k + ' Valor']) || 0))); return { activa: !!(e && e['Taxa ' + k + ' Activa'] === true) && valor > 0, valor, obrigatoria: !!(e && e['Taxa ' + k + ' Obrigatoria'] === true) }; };
+  return { inscricao: um('Inscricao'), matricula: um('Matricula') };
+}
+const NOME_TAXA = { inscricao: 'Taxa de inscrição', matricula: 'Taxa de matrícula' };
+// taxas a cobrar numa matrícula. A inscrição só se cobra a quem entra de novo (não nas renovações); a matrícula cobra-se sempre.
+function taxasDaMatricula(cfg, tipo, origem, online) {
+  if (origem === 'importacao') return [];
+  const t = cfg.taxas, l = [];
+  if (tipo !== 'renovacao' && origem !== 'renovacao') {
+    if (online && online.inscricao > 0) l.push({ k: 'inscricao', valor: online.inscricao, obrigatoria: t.inscricao.obrigatoria, paga: !!online.pagas });
+    else if (t.inscricao.activa && !(online && online.inscricao_ja_paga)) l.push({ k: 'inscricao', valor: t.inscricao.valor, obrigatoria: t.inscricao.obrigatoria });
+  }
+  if (online && online.matricula > 0) l.push({ k: 'matricula', valor: online.matricula, obrigatoria: t.matricula.obrigatoria, paga: !!online.pagas });
+  else if (t.matricula.activa) l.push({ k: 'matricula', valor: t.matricula.valor, obrigatoria: t.matricula.obrigatoria });
+  return l;
+}
+// cria as taxas como valores a pagar do estudante; as recebidas no balcão ficam logo pagas com recibo; as pagas online ficam pagas sem novo recibo
+async function criarTaxas(escolaId, est, taxas, ano, quemId) {
+  const venc = new Date(Date.now() + 15 * 864e5); venc.setUTCHours(21, 59, 0, 0);
+  const out = [], balcao = [];
+  for (const t of taxas) {
+    const linha = { 'Escola': escolaId, 'Estudante': est._id, 'Turma': est['Turma'] || '', 'Ano Lectivo': ano, 'Tipo': t.k, 'Mes': 0, 'Descricao': NOME_TAXA[t.k] + ' · ' + ano, 'Valor': t.valor,
+      'Vencimento': venc.toISOString(), 'Multa': 0, 'Total': t.valor, 'Estado': 'aberta' };
+    if (est['Encarregado']) linha['Encarregado'] = est['Encarregado'];
+    if (t.paga) Object.assign(linha, { 'Estado': 'paga', 'Pago Em': new Date().toISOString(), 'Pago Via': 'inscricao online' });
+    const id = await criar('propina', linha);
+    if (t.recebida && !t.paga) balcao.push({ id, valor: t.valor });
+    out.push({ id, tipo: t.k, descricao: linha['Descricao'], valor: t.valor, paga: !!(t.paga || t.recebida) });
+  }
+  let recibo = '', pagamento = '';
+  if (balcao.length) {
+    pagamento = await criar('pagamento', { 'Escola': escolaId, 'Estudante': est._id, 'Encarregado': est['Encarregado'] || undefined, 'Propinas': balcao.map(x => x.id), 'Metodo': 'balcao',
+      'Valor': balcao.reduce((a, x) => a + x.valor, 0), 'Multa Incluida': 0, 'Estado': 'pendente', 'Recebido Por': quemId || '', 'Referencia': 'CX-' + Date.now().toString(36).toUpperCase() });
+    recibo = await aplicarPago(await obter('pagamento', pagamento), { 'Transacao': 'numerario' });
+  }
+  return { taxas: out, recibo, pagamento };
+}
 function configMatriculas(e) {
   const docs = lerJSON(e && e['Docs Matricula'], null);
   return {
@@ -1018,6 +1063,7 @@ function configMatriculas(e) {
     turma_max: Math.max(1, Number((e && e['Turma Max']) || 40)),
     turmas_auto: !e || e['Turmas Auto'] !== false,
     aviso_vagas: avisoVagas(e),
+    taxas: taxasEscola(e),
     docs: docs && typeof docs === 'object' && !Array.isArray(docs) ? docs : DOCS_MATRICULA
   };
 }
@@ -1187,6 +1233,11 @@ async function matricularCore(escolaId, b) {
   if (!cfg.abertas && !b.forcar) { const e = pub('As matrículas para ' + anoLectivo + ' estão fechadas. Abra-as em Matrículas → Configuração.'); e.publico = 423; throw e; }
   const tipo = TIPOS_MAT[b.tipo] ? b.tipo : 'nova';
   if (tipo === 'transferencia' && txt(b.escola_anterior, 120).length < 3) throw pub('Escreva o nome da escola de onde o aluno vem transferido.');
+  // v6.11: taxas de inscrição e matrícula. No balcão, as obrigatórias têm de ser recebidas para concluir.
+  const recebidas = Array.isArray(b.taxas_recebidas) ? b.taxas_recebidas.map(String) : [];
+  const taxas = taxasDaMatricula(cfg, tipo, b.origem, b.taxas_online || null).map(t => Object.assign(t, { recebida: recebidas.includes(t.k) }));
+  if (b.origem === 'balcao') { const falta = taxas.filter(t => t.obrigatoria && !t.recebida);
+    if (falta.length) { const e = pub('Para concluir a matrícula é obrigatório receber: ' + falta.map(t => NOME_TAXA[t.k].toLowerCase() + ' (' + t.valor + ' MT)').join(' e ') + '. Marque «Recebi agora» depois de receber o valor.'); e.publico = 402; e.taxas = true; throw e; } }
   return naFilaSMS('turma|' + escolaId, async () => {
     // turma: a escolhida (se tiver vaga) ou a primeira com vaga da classe/curso; se estiverem todas cheias, cria a seguinte
     let turma, criada = false, alvo;
@@ -1237,6 +1288,7 @@ async function matricularCore(escolaId, b) {
       campos['Telefone'] = telEst.replace(/(\d{2})(\d{3})(\d{4})/, '$1 $2 $3');
     }
     const id = await criar('estudante', campos);
+    const cobr = taxas.length ? await criarTaxas(escolaId, Object.assign({ _id: id }, campos), taxas, anoLectivo, b.quem_id).catch(e => { console.error('[taxas] ' + e.message); return { taxas: [], recibo: '', pagamento: '' }; }) : { taxas: [], recibo: '', pagamento: '' };
     let sms = 0;
     const link = noGescolar(esc['Subdominio']), en = esc['Nome'] || 'A escola', tn = turma['Nome'] || '';
     if (b.sms !== false) {
@@ -1253,12 +1305,12 @@ async function matricularCore(escolaId, b) {
     }
     cachePainel.delete(escolaId);
     avisarPoucasVagas(escolaId, turma['Curso'] ? { nivel, curso: turma['Curso'], ano: Number(turma['Ano Curso'] || 1) } : { nivel, classe: classeNorm(nivel, turma['Classe']) }, anoLectivo, b.origem === 'online' ? 'online' : 'matricula').catch(() => {});
-    return { id, numero, sms, turma: { id: turma._id, nome: turma['Nome'] }, turma_criada: criada, docs_completos: ed.completos, falta: ed.falta };
+    return { id, numero, sms, turma: { id: turma._id, nome: turma['Nome'] }, turma_criada: criada, docs_completos: ed.completos, falta: ed.falta, taxas: cobr.taxas, recibo: cobr.recibo, pagamento: cobr.pagamento };
   });
 }
 
 app.post('/matricular', exigeDireccao, rota(async (req, res) => {
-  const r = await matricularCore(req.escola, Object.assign({}, req.body || {}, { origem: 'balcao', quem: 'Secretaria', docs_atuais: {} }));
+  const r = await matricularCore(req.escola, Object.assign({}, req.body || {}, { origem: 'balcao', quem: 'Secretaria', quem_id: req.sessao.u, docs_atuais: {}, taxas_online: null }));
   res.json(Object.assign({ ok: true }, r));
 }));
 // ---------- rotas das matrículas (v5.27) ----------
@@ -1278,9 +1330,27 @@ app.post('/matriculas-config-guardar', exigeSoDireccao, rota(async (req, res) =>
     docs[k] = l.slice(0, 15).map(d => ({ nome: txt(d && d.nome, 120), obrigatorio: !(d && d.obrigatorio === false) })).filter(d => d.nome);
   }
   const av = b.aviso_vagas === undefined ? null : Math.max(0, Math.min(50, Math.round(num(b.aviso_vagas, 5))));
-  await mudar('escola', req.escola, Object.assign(av === null ? {} : { 'Aviso Vagas': av }, { 'Ano Matricula': ano, 'Matriculas Abertas': !!b.abertas, 'Turma Max': max, 'Turmas Auto': !!b.turmas_auto, 'Docs Matricula': JSON.stringify(Object.keys(docs).length ? docs : DOCS_MATRICULA) }));
+  const tx = {};
+  if (b.taxas && typeof b.taxas === 'object') for (const [k, K] of [['inscricao', 'Inscricao'], ['matricula', 'Matricula']]) {
+    const t = b.taxas[k] || {}, valor = Math.round(num(t.valor, 0));
+    if (valor < 0 || valor > 500000) return erro(res, 400, 'O valor da ' + NOME_TAXA[k].toLowerCase() + ' parece errado. Verifique.');
+    if (t.activa && valor < 1) return erro(res, 400, 'Escreva o valor da ' + NOME_TAXA[k].toLowerCase() + ', ou desligue essa cobrança.');
+    tx['Taxa ' + K + ' Activa'] = !!t.activa; tx['Taxa ' + K + ' Valor'] = valor; tx['Taxa ' + K + ' Obrigatoria'] = !!t.activa && !!t.obrigatoria;
+  }
+  await mudar('escola', req.escola, Object.assign(av === null ? {} : { 'Aviso Vagas': av }, tx, { 'Ano Matricula': ano, 'Matriculas Abertas': !!b.abertas, 'Turma Max': max, 'Turmas Auto': !!b.turmas_auto, 'Docs Matricula': JSON.stringify(Object.keys(docs).length ? docs : DOCS_MATRICULA) }));
   cachePainel.delete(req.escola);
   res.json({ ok: true });
+}));
+app.post('/taxas-guardar', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, tx = {};
+  for (const [k, K] of [['inscricao', 'Inscricao'], ['matricula', 'Matricula']]) {
+    const t = (b.taxas || {})[k] || {}, valor = Math.round(num(t.valor, 0));
+    if (valor < 0 || valor > 500000) return erro(res, 400, 'O valor da ' + NOME_TAXA[k].toLowerCase() + ' parece errado. Verifique.');
+    if (t.activa && valor < 1) return erro(res, 400, 'Escreva o valor da ' + NOME_TAXA[k].toLowerCase() + ', ou escolha «Não cobra».');
+    tx['Taxa ' + K + ' Activa'] = !!t.activa; tx['Taxa ' + K + ' Valor'] = valor; tx['Taxa ' + K + ' Obrigatoria'] = !!t.activa && !!t.obrigatoria;
+  }
+  await mudar('escola', req.escola, tx);
+  res.json({ ok: true, taxas: taxasEscola(await obter('escola', req.escola)) });
 }));
 // o que aparece no formulário de matrícula: turmas da classe com vagas e documentos pedidos
 app.post('/matricula-opcoes', exigeDireccao, rota(async (req, res) => {
@@ -1294,7 +1364,7 @@ app.post('/matricula-opcoes', exigeDireccao, rota(async (req, res) => {
     .map(t => { const n = ests.filter(x => ativoEst(x) && x['Turma'] === t._id).length, cap = Number(t['Capacidade']) || cfg.turma_max; return { id: t._id, nome: t['Nome'], estudantes: n, capacidade: cap, vagas: Math.max(0, cap - n) }; })
     .sort((a, b2) => a.nome.localeCompare(b2.nome, 'pt', { numeric: true }));
   const tipo = TIPOS_MAT[b.tipo] ? b.tipo : 'nova';
-  res.json({ ok: true, ano, abertas: cfg.abertas, turmas_auto: cfg.turmas_auto, turma_max: cfg.turma_max, turmas: L, documentos: docsExigidos(cfg, alvo.nivel, alvo.curso ? '' : alvo.classe, tipo) });
+  res.json({ ok: true, ano, abertas: cfg.abertas, turmas_auto: cfg.turmas_auto, turma_max: cfg.turma_max, turmas: L, taxas: taxasDaMatricula(cfg, tipo, 'balcao', null), documentos: docsExigidos(cfg, alvo.nivel, alvo.curso ? '' : alvo.classe, tipo) });
 }));
 app.post('/estudante-documentos', exigeDireccao, rota(async (req, res) => {
   const e = await daMinhaEscola('estudante', String((req.body || {}).id || ''), req.escola), esc = await obter('escola', req.escola), cfg = configMatriculas(esc);
@@ -1665,8 +1735,13 @@ function calcPropina(p, regras) {
   if (venc && Date.now() > venc.getTime() + 864e5 - 1) meses = Math.max(1, Math.ceil((Date.now() - venc.getTime()) / (30 * 864e5)));
   // v6.6: a multa é uma percentagem da mensalidade OU um valor fixo em meticais; por cada mês de atraso OU uma só vez
   //   Escola → Multa Tipo (percent | fixo) · Multa Percent · Multa Max (tecto em %) · Multa Valor (MT) · Multa Valor Max (tecto em MT, 0 = sem tecto) · Multa Modo (mes | unica)
-  const temMulta = (p['Tipo'] || 'propina') === 'propina' && meses > 0, vezes = regras.multa_modo === 'unica' ? 1 : meses;
+  const temMulta = (p['Tipo'] || 'propina') === 'propina' && meses > 0 && regras.multa_tipo !== 'nenhuma', vezes = regras.multa_modo === 'unica' ? 1 : meses;
   let multa = 0;
+  if (temMulta && regras.multa_tipo === 'niveis') {   // dias de atraso contados a partir do dia limite; aplica-se o nível mais alto já atingido
+    const dias = Math.floor((Date.now() - venc.getTime()) / 864e5);
+    for (const n of (regras.multa_niveis || [])) if (dias >= n.dias) multa = n.valor;
+    return { valor, multa, total: valor + multa, estado: 'atrasada', meses_atraso: meses, dias_atraso: dias };
+  }
   if (temMulta && regras.multa_tipo === 'fixo') { multa = Math.max(0, Number(regras.multa_valor || 0)) * vezes; const tecto = Number(regras.multa_valor_max || 0); if (tecto > 0) multa = Math.min(multa, tecto); multa = Math.round(multa); }
   else if (temMulta) { const tp = Number(regras.multa_max == null || regras.multa_max === '' ? 25 : regras.multa_max); multa = Math.round(valor * Math.min(tp > 0 ? tp : 1e9, Number(regras.multa || 0) * vezes) / 100); }
   return { valor, multa, total: valor + multa, estado: meses ? 'atrasada' : 'aberta', meses_atraso: meses };
@@ -1697,14 +1772,26 @@ async function criarEmLote(tipo, lista) {
 
 // ---------- propinas: gerar, listar ----------
 app.post('/multas-regras-guardar', exigeSoDireccao, rota(async (req, res) => {
-  const b = req.body || {}, tipo = b.tipo === 'fixo' ? 'fixo' : 'percent', modo = b.modo === 'unica' ? 'unica' : 'mes';
+  const b = req.body || {}, tipo = ['fixo', 'niveis', 'nenhuma'].includes(b.tipo) ? b.tipo : 'percent', modo = b.modo === 'unica' ? 'unica' : 'mes';
+  const ini = Math.round(num(b.dia_inicio, 1));
+  if (ini < 1 || ini > 28) return erro(res, 400, 'O dia de início da cobrança vai de 1 a 28.');
+  const bruto = Array.isArray(b.niveis) ? b.niveis.filter(x => x && (String(x.dias || '') !== '' || String(x.valor || '') !== '')) : [];
+  if (bruto.length > 5) return erro(res, 400, 'Pode configurar até 5 níveis de multa.');
+  for (const x of bruto) { const d = Number(x.dias), v = Number(x.valor);
+    if (!(d >= 1 && d <= 365) || d !== Math.round(d)) return erro(res, 400, 'Em cada nível, os dias de atraso vão de 1 a 365.');
+    if (!(v >= 1 && v <= 100000)) return erro(res, 400, 'Em cada nível, escreva o valor da multa em meticais.'); }
+  const niveis = niveisMulta(bruto);
+  if (new Set(niveis.map(n => n.dias)).size !== niveis.length) return erro(res, 400, 'Há dois níveis com os mesmos dias de atraso.');
+  for (let k = 1; k < niveis.length; k++) if (niveis[k].valor < niveis[k - 1].valor) return erro(res, 400, 'A multa não pode baixar com mais dias de atraso: reveja os valores dos níveis.');
+  if (tipo === 'niveis' && !niveis.length) return erro(res, 400, 'Preencha pelo menos um nível: dias de atraso e valor da multa.');
   const dia = Math.round(num(b.dia_limite, 10)), pct = num(b.percent, 0), max = num(b.percent_max, 0), valor = Math.round(num(b.valor, 0)), vmax = Math.round(num(b.valor_max, 0));
   if (dia < 1 || dia > 28) return erro(res, 400, 'O dia limite de pagamento vai de 1 a 28.');
+  if (ini > dia) return erro(res, 400, 'O dia de início da cobrança tem de ser antes do dia limite de pagamento.');
   if (pct < 0 || pct > 100 || max < 0 || max > 300) return erro(res, 400, 'A percentagem da multa vai de 0 a 100 e o tecto de 0 a 300.');
   if (valor < 0 || valor > 100000 || vmax < 0 || vmax > 1000000) return erro(res, 400, 'O valor da multa parece demasiado alto. Verifique.');
   if (tipo === 'percent' && max && max < pct) return erro(res, 400, 'O tecto da multa não pode ser menor do que a percentagem.');
   if (tipo === 'fixo' && vmax && vmax < valor) return erro(res, 400, 'O tecto da multa não pode ser menor do que o valor.');
-  await mudar('escola', req.escola, { 'Dia Limite': dia, 'Multa Tipo': tipo, 'Multa Modo': modo, 'Multa Percent': Math.round(pct * 10) / 10, 'Multa Max': Math.round(max * 10) / 10, 'Multa Valor': valor, 'Multa Valor Max': vmax });
+  await mudar('escola', req.escola, { 'Dia Inicio': ini, 'Multa Niveis': JSON.stringify(niveis), 'Dia Limite': dia, 'Multa Tipo': tipo, 'Multa Modo': modo, 'Multa Percent': Math.round(pct * 10) / 10, 'Multa Max': Math.round(max * 10) / 10, 'Multa Valor': valor, 'Multa Valor Max': vmax });
   cachePainel.delete(req.escola);
   res.json({ ok: true, regras: (await resumoEscola(req.escola)).regras });
 }));
@@ -2898,7 +2985,7 @@ app.post('/cobranca-extra', exigeDireccao, rota(async (req, res) => {
 }));
 app.post('/cobranca-extra-anular', exigeDireccao, rota(async (req, res) => {
   const p = await daMinhaEscola('propina', String((req.body || {}).id || ''), req.escola);
-  if (!['extra', 'repeticao'].includes(p['Tipo'])) return erro(res, 400, 'Só se anulam aqui os valores acrescentados à mão. As mensalidades não.');
+  if (!['extra', 'repeticao', 'inscricao', 'matricula'].includes(p['Tipo'])) return erro(res, 400, 'Só se anulam aqui os valores acrescentados à mão. As mensalidades não.');
   if (p['Estado'] === 'paga') return erro(res, 400, 'Este valor já foi pago: não pode ser anulado.');
   await mudar('propina', p._id, { 'Estado': 'anulada', 'Anulada Por': req.sessao.u });
   cachePainel.delete(req.escola);
@@ -3468,6 +3555,8 @@ async function renovarUm(escola, id, alvo, ano, cfg) {
     const hist = lerJSON(e['Historico'], []); hist.push({ tipo: 'renovacao', data: new Date().toISOString(), ano: e['Ano Lectivo'], turma: e['Turma'], classe: e['Classe'] || '' });
     await mudar('estudante', e._id, { 'Turma': turma._id, 'Ano Lectivo': ano, 'Classe': turma['Classe'] || '', 'Curso': turma['Curso'] || '', 'Ano Curso': Number(turma['Ano Curso'] || 0),
       'Tipo Matricula': 'renovacao', 'Origem': 'renovacao', 'Data Matricula': new Date().toISOString(), 'Historico': JSON.stringify(hist.slice(-50)) });
+    const txR = taxasDaMatricula(cfg, 'renovacao', 'renovacao', null);
+    if (txR.length) await criarTaxas(escola, Object.assign({}, e, { 'Turma': turma._id }), txR, ano, '').catch(er => console.error('[taxas] ' + er.message));
     return { id: e._id, nome: e['Nome'], turma: turma['Nome'] };
   });
 }
@@ -5438,7 +5527,9 @@ app.post('/inscricao-online-matricular', exigeDireccao, rota(async (req, res) =>
     const nivel = String(b.nivel || CODIGO_NIVEL[(l && l['Nivel']) || ''] || '').toUpperCase();
     r = await matricularCore(req.escola, { nome: i['Nome'], turma: b.turma ? String(b.turma) : '', nivel, classe: b.classe || i['Classe'], curso: b.curso_ensino || i['Curso'], ano: b.ano || i['Ano Curso'],
       sexo: i['Sexo'], tipo: i['Tipo Matricula'] || 'nova', escola_anterior: i['Escola Anterior'], nascimento: i['Nascimento'], telefone: i['Telefone'],
-      enc_nome: i['Encarregado Nome'], enc_telefone: i['Encarregado Telefone'], enc_email: i['Email'], docs_atuais: lerJSON(i['Documentos'], {}), origem: 'online', quem: 'Inscrição online', forcar: !!b.forcar });
+      enc_nome: i['Encarregado Nome'], enc_telefone: i['Encarregado Telefone'], enc_email: i['Email'], docs_atuais: lerJSON(i['Documentos'], {}), origem: 'online', quem: 'Inscrição online', quem_id: req.sessao.u, forcar: !!b.forcar,
+      taxas_online: (() => { const t = lerJSON(i['Taxas'], null), pago = Number(i['Valor'] || 0) > 0;
+        return t ? { inscricao: Number(t.inscricao || 0), matricula: Number(t.matricula || 0), pagas: !!t.pagar_agora && pago } : { inscricao: 0, matricula: 0, pagas: false, inscricao_ja_paga: pago }; })() });
   }
   await mudar('inscricaoonline', i._id, { 'Estado': 'matriculada', 'Estudante': r.id || '', 'Numero': r.numero || '' });
   res.json({ ok: true, numero: r.numero, sms: r.sms, turma: r.turma, turma_criada: r.turma_criada, docs_completos: r.docs_completos });
@@ -5466,7 +5557,7 @@ app.post('/pub/link', rota(async (req, res) => {
   const sit = sit0.aberto && !cfgM.abertas ? { aberto: false, motivo: 'As matrículas desta escola estão fechadas de momento.' }
     : sit0.aberto && Number(l['Preco'] || 0) > 0 && !pagamentosOnline(esc) ? { aberto: false, motivo: 'Esta escola ainda não recebe pagamentos online. Faça a inscrição na secretaria da escola.' } : sit0;
   const nvL = CODIGO_NIVEL[l['Nivel']] || '', cursosL = (nvL === 'TEC' || nvL === 'SUP') ? (await procurarTodos('curso', daEscola(esc._id)).catch(() => [])).filter(c => c['Activo'] !== false).filter(c => (CODIGO_NIVEL[c['Nivel']] || c['Nivel']) === nvL).map(c => ({ id: c._id, nome: c['Nome'], grau: c['Grau'] || '', duracao: Number(c['Duracao'] || 1), regime: regimeCurso(c), duracao_curta: duracaoCurta(c), taxa: taxaInscricaoCurso(c) })) : [];
-  res.json({ ok: true, ano_lectivo: cfgM.ano, classes: CLASSES[nvL] || [], cursos: cursosL, docs: cfgM.docs, escola: { nome: esc['Nome'] || '', logotipo: esc['Logotipo'] || '', telefone: esc['Telefone'] || '', email: esc['Email'] || '', morada: esc['Morada'] || '' },
+  res.json({ ok: true, ano_lectivo: cfgM.ano, taxas: cfgM.taxas, pag_online: pagamentosOnline(esc), classes: CLASSES[nvL] || [], cursos: cursosL, docs: cfgM.docs, escola: { nome: esc['Nome'] || '', logotipo: esc['Logotipo'] || '', telefone: esc['Telefone'] || '', email: esc['Email'] || '', morada: esc['Morada'] || '' },
     link: linkOut(l), aberto: sit.aberto, motivo: sit.motivo || '', restantes: sit.restantes == null ? null : sit.restantes });
 }));
 async function confirmarInscricaoSMS(i, l, esc) {
@@ -5522,7 +5613,12 @@ app.post('/pub/inscrever', rota(async (req, res) => {
     if (c.obrigatorio && !v) return erro(res, 400, 'Responda a "' + c.rotulo + '".');
     if (v) respostas[c.rotulo] = v;
   }
-  const preco = precoCurso !== null ? precoCurso : Number(l['Preco'] || 0);
+  // v6.11: se a escola ligou as taxas, o valor online é inscrição + matrícula; se nenhuma for obrigatória o candidato pode pagar depois na escola
+  const txE = cfgM.taxas, comTaxas = txE.inscricao.activa || txE.matricula.activa;
+  const txI = txE.inscricao.activa ? (precoCurso !== null ? precoCurso : txE.inscricao.valor) : 0, txM = txE.matricula.activa ? txE.matricula.valor : 0;
+  const obrigOn = (txE.inscricao.activa && txE.inscricao.obrigatoria && txI > 0) || (txE.matricula.activa && txE.matricula.obrigatoria);
+  const depois = comTaxas && !obrigOn && (String(b.metodo || '').toLowerCase() === 'depois' || !pagamentosOnline(esc));
+  const preco = comTaxas ? (depois ? 0 : txI + txM) : (precoCurso !== null ? precoCurso : Number(l['Preco'] || 0));
   const metodo = String(b.metodo || '').toLowerCase(), numero = tel9(b.numero);
   if (preco && !pagamentosOnline(esc)) return erro(res, 403, 'Esta escola ainda não recebe pagamentos online. Faça a inscrição na secretaria da escola.');
   if (preco && preco < MOZ_MIN) return erro(res, 400, 'Esta inscrição ainda não pode ser paga online: o valor mínimo é ' + MOZ_MIN + ' MT. Contacte a escola.');
@@ -5539,8 +5635,8 @@ app.post('/pub/inscrever', rota(async (req, res) => {
   const chave = require('crypto').randomBytes(12).toString('hex');
   const fmt = t => t ? t.replace(/(\d{2})(\d{3})(\d{4})/, '$1 $2 $3') : '';
   const campos = { 'Escola': esc._id, 'Link': l._id, 'Nome': nome, 'Telefone': fmt(tel), 'Nascimento': b.nascimento || '', 'Encarregado Nome': (comEnc || encDado) ? txt(b.enc_nome, 100) : '',
-    'Encarregado Telefone': (comEnc || encDado) ? fmt(telEnc) : '', 'Email': email, 'Respostas': JSON.stringify(respostas), 'Valor': preco, 'Metodo': preco ? metodo : 'gratis',
-    'Estado': preco ? 'pendente' : 'paga', 'Chave': chave,
+    'Encarregado Telefone': (comEnc || encDado) ? fmt(telEnc) : '', 'Email': email, 'Respostas': JSON.stringify(respostas), 'Valor': preco, 'Metodo': preco ? metodo : (depois ? 'depois' : 'gratis'),
+    'Estado': preco ? 'pendente' : 'paga', 'Chave': chave, 'Taxas': comTaxas ? JSON.stringify({ inscricao: txI, matricula: txM, pagar_agora: !depois && (txI + txM) > 0 }) : '',
     'Classe': classeI, 'Curso': cursoI, 'Ano Curso': anoI, 'Sexo': b.sexo === 'F' ? 'F' : b.sexo === 'M' ? 'M' : '', 'Tipo Matricula': tipoI, 'Escola Anterior': txt(b.escola_anterior, 120) };
   if (docsEnv.length) campos['Documentos'] = JSON.stringify(await juntarDocs(esc._id, 'insc-' + chave.slice(0, 10), {}, docsEnv.filter(d => d.ficheiro).map(d => Object.assign(d, { entregue: true })), 'Inscrição online'));
   if (!preco) campos['Pago Em'] = new Date().toISOString();
