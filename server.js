@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.7.0';
+const VERSAO = 'gescolar-proxy 6.8.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -69,10 +69,50 @@ const TESTE_DIAS = Math.max(1, Math.min(90, Number(process.env.TESTE_DIAS || 7))
 
 const app = express();
 app.set('trust proxy', true);
+// ============================================================
+//  SEGURANÇA (v6.8.0)
+//  1. Cabeçalhos de segurança em todas as respostas (sem cache, sem iframes, sem adivinhar tipos, só HTTPS).
+//  2. IP real do cliente: o que a rede do Render/Cloudflare garante (cf-connecting-ip / true-client-ip), não o que o cliente escreve.
+//  3. Limite global de pedidos por IP e por sessão, além dos travões de cada rota.
+//  4. Sessões verificadas ao vivo: conta desactivada, papel alterado ou palavra-passe mudada → a sessão deixa de valer em menos de 1 minuto.
+//  5. Erros sem pormenores internos; corpo JSON inválido responde 400 limpo.
+// ============================================================
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+  res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), microphone=(), payment=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+const IP_OK = /^[0-9a-fA-F:.]{3,45}$/;
+function ipDe(req) {
+  const h = req.headers || {};
+  for (const k of ['cf-connecting-ip', 'true-client-ip']) { const v = String(h[k] || '').trim(); if (v && IP_OK.test(v)) return v; }
+  return String(req.ip || (req.socket && req.socket.remoteAddress) || '0');
+}
+// limite global por minuto. Uma escola inteira sai para a internet pelo mesmo IP, por isso o limite por IP é largo para quem tem sessão
+//   e apertado para pedidos sem sessão (onde estão os ataques de força bruta e de recolha de dados). O webhook de pagamentos fica de fora.
+//   LIMITE_ANON (sem sessão, por IP; por defeito 150) · LIMITE_SESSAO (por sessão; 300) · LIMITE_IP (com sessão, por IP; 3000)
+const LIMITE_ANON = Math.max(30, Number(process.env.LIMITE_ANON || 150)), LIMITE_SESSAO = Math.max(60, Number(process.env.LIMITE_SESSAO || 300)), LIMITE_IP = Math.max(300, Number(process.env.LIMITE_IP || 3000));
+const contagens = new Map();
+function contar(chave, max) {
+  const min = Math.floor(Date.now() / 60000), c = contagens.get(chave);
+  if (!c || c.min !== min) { contagens.set(chave, { min, n: 1 }); return false; }
+  return ++c.n > max;
+}
+setInterval(() => { const min = Math.floor(Date.now() / 60000); for (const [k, c] of contagens) if (c.min < min) contagens.delete(k); }, 90e3).unref();
+
 // o envio de ficheiros no chat precisa de pedidos maiores; o resto fica com 1 MB
 const jsonPequeno = express.json({ limit: '1mb' }), jsonGrande = express.json({ limit: '30mb' });
 const COM_FICHEIROS = new Set(['/chat/enviar', '/matricular', '/estudante-documentos-guardar', '/pub/inscrever']);   // v5.27: documentos da matrícula
 app.use((req, res, next) => (COM_FICHEIROS.has(req.path) ? jsonGrande : jsonPequeno)(req, res, next));
+// corpo que não é JSON válido, ou grande demais: resposta limpa, sem pormenores do servidor
+app.use((err, req, res, next) => { if (!err) return next(); const grande = err.type === 'entity.too.large'; res.status(grande ? 413 : 400).json({ ok: false, erro: grande ? 'O pedido é grande demais.' : 'Pedido inválido.' }); });
 
 // ---------- CORS ----------
 app.use((req, res, next) => {
@@ -85,6 +125,15 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Max-Age', '600');
   }
   if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+// limite global de pedidos (depois do CORS, para o navegador conseguir ler a resposta 429)
+app.use((req, res, next) => {
+  if (req.method === 'OPTIONS' || req.path.startsWith('/wh-moz/')) return next();
+  if (contagens.size > 200000) contagens.clear();
+  const a = req.headers.authorization || '', ip = ipDe(req), comSessao = a.startsWith('Bearer ') && !!verificar(a.slice(7));
+  const demais = comSessao ? (contar('tk|' + crypto.createHash('sha256').update(a).digest('base64').slice(0, 22), LIMITE_SESSAO) || contar('ip|' + ip, LIMITE_IP)) : contar('an|' + ip, LIMITE_ANON);
+  if (demais) { res.setHeader('Retry-After', '60'); return res.status(429).json({ ok: false, erro: 'Muitos pedidos seguidos. Espere um minuto e tente de novo.' }); }
   next();
 });
 
@@ -115,7 +164,7 @@ const nomeTabela = t => NOME_TABELA[t] || t;
 // erro do Bubble ao ler uma lista: quase sempre é a tabela que não existe (404) ou um campo que falta (400)
 function erroTabela(tipo, e) {
   if (e && (e.status === 404 || e.status === 400)) {
-    const x = new Error((SUPA ? 'A base de dados não conseguiu ler a tabela «' : 'No Bubble falta a tabela «') + nomeTabela(tipo) + (SUPA ? '». ' : '» ou um campo dela. ') + 'Detalhe: ' + String(e.bubble || e.message).slice(0, 160));
+    const x = new Error((SUPA ? 'A base de dados não conseguiu ler a tabela «' : 'No Bubble falta a tabela «') + nomeTabela(tipo) + (SUPA ? '». ' : '» ou um campo dela. ') + 'Avise o suporte do Gescolar.'); console.error('[dados] ' + nomeTabela(tipo) + ': ' + String(e.bubble || e.message).slice(0, 300));
     x.publico = 400; x.tabela = nomeTabela(tipo); return x;
   }
   return e;
@@ -126,7 +175,7 @@ const obter = (tipo, id) => SUPA ? rpc('gs_obter', { p_tipo: tipo, p_id: String(
 // ao gravar, o Bubble recusa com 400 quando falta um campo ou o tipo não bate certo: dizer qual
 function erroGravar(tipo, e) {
   if (e && (e.status === 400 || e.status === 404)) {
-    const x = new Error((SUPA ? 'A base de dados não aceitou gravar na tabela «' + nomeTabela(tipo) + '». ' : 'O Bubble não aceitou gravar na tabela «' + nomeTabela(tipo) + '». Falta criar um campo ou o tipo dele está diferente. ') + 'Detalhe: ' + String(e.bubble || e.message).slice(0, 200));
+    const x = new Error((SUPA ? 'A base de dados não aceitou gravar na tabela «' + nomeTabela(tipo) + '». ' : 'O Bubble não aceitou gravar na tabela «' + nomeTabela(tipo) + '». Falta criar um campo ou o tipo dele está diferente. ') + 'Avise o suporte do Gescolar.'); console.error('[dados] gravar ' + nomeTabela(tipo) + ': ' + String(e.bubble || e.message).slice(0, 300));
     x.publico = 400; x.tabela = nomeTabela(tipo); return x;
   }
   return e;
@@ -216,6 +265,7 @@ async function contaLocal(nome, body, tokenUser) {
     const u = await achaUser(); if (!u) throw erroConta('Utilizador não encontrado');
     const temp = crypto.randomBytes(12).toString('base64url');
     await rpc('gs_segredo_mudar', { p_tipo: 'user', p_id: u._id, p_segredo: hashSenha(temp) });
+    await mudar('user', u._id, { 'Sessoes Desde': new Date().toISOString() }).catch(() => {}); esquecerConta(u._id);   // v6.8: palavra-passe nova → todas as sessões anteriores terminam
     return { status: 'success', response: { senha: temp } };
   }
   if (nome === 'senha-mudar') {
@@ -242,12 +292,13 @@ async function guardarFicheiroSupabase(nome, base64, tipoMime) {
 // ---------- sessões assinadas ----------
 const b64 = s => Buffer.from(s).toString('base64url');
 function assinar(dados, dias) {
-  const corpo = b64(JSON.stringify(Object.assign({}, dados, { exp: Date.now() + (dias || SESSAO_DIAS) * 864e5 })));
+  if (SESSION_SECRET.length < 32) throw new Error('SESSION_SECRET em falta ou curto: precisa de pelo menos 32 caracteres no Render');
+  const corpo = b64(JSON.stringify(Object.assign({}, dados, { iat: Date.now(), exp: Date.now() + (dias || SESSAO_DIAS) * 864e5 })));
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(corpo).digest('base64url');
   return corpo + '.' + sig;
 }
 function verificar(token) {
-  if (!token || !SESSION_SECRET) return null;
+  if (!token || SESSION_SECRET.length < 32 || String(token).length > 2000) return null;
   const [corpo, sig] = String(token).split('.');
   if (!corpo || !sig) return null;
   const certo = crypto.createHmac('sha256', SESSION_SECRET).update(corpo).digest('base64url');
@@ -277,6 +328,43 @@ function presencaDe(escolaId) {
   if (m) for (const [k, t] of m) { if (t > ultimo) ultimo = t; if (t >= lim) { online++; const p = k.split(':')[0] || 'Outro'; papeis[p] = (papeis[p] || 0) + 1; } }
   return { online, papeis, ultimo: ultimo ? new Date(ultimo).toISOString() : null };
 }
+// ---------- v6.8: a sessão é confirmada ao vivo (com memória de 45 s para não pesar na base de dados) ----------
+//  Deixa de valer logo que: a conta é desactivada ou apagada, muda de papel ou de escola, deixa de ser da equipa do Gescolar,
+//  ou a palavra-passe é mudada («Sessoes Desde» passa a ser posterior à emissão do token).
+const CONTAS = new Map();   // 'tipo:id' → { em, d }
+const CONTA_SEG = 45;
+function esquecerConta(id) { for (const k of CONTAS.keys()) if (k.endsWith(':' + id)) CONTAS.delete(k); }
+async function contaValida(s) {
+  const tipo = s.t === 'portal' ? (s.p === 'Estudante' ? 'estudante' : s.p === 'Professor' ? 'professor' : 'encarregado') : 'user';
+  const k = tipo + ':' + s.u, g = CONTAS.get(k);
+  let d = g && Date.now() - g.em < CONTA_SEG * 1000 ? g.d : undefined;
+  if (d === undefined) {
+    try { d = await obter(tipo, s.u); } catch (e) { if (e && e.publico === 404) d = null; else { console.error('[sessão] não foi possível confirmar a conta:', e.message); return true; } }
+    if (CONTAS.size > 20000) CONTAS.clear();
+    CONTAS.set(k, { em: Date.now(), d: d || null });
+  }
+  if (!d) return false;
+  const emitido = Number(s.iat) || (Number(s.exp) - (s.t === 'portal' ? PORTAL_DIAS : SESSAO_DIAS) * 864e5);
+  if (d['Sessoes Desde'] && emitido < Date.parse(d['Sessoes Desde'])) return false;
+  if (tipo === 'user') {
+    if (d['Activo'] === false) return false;
+    if ((s.p || null) !== (d['Papel'] || null)) return false;
+    if ((s.e || null) !== (d['Escola'] || null)) return false;
+    if (s.pl === 1 && d['Papel'] !== 'Plataforma' && !PLATAFORMA_EMAILS.includes(String(emailDoUser(d) || '').toLowerCase())) return false;
+    return true;
+  }
+  if (d['Escola'] !== s.e) return false;
+  if (tipo === 'estudante') return (d['Estado'] || 'activo') === 'activo';
+  return d['Activo'] !== false;
+}
+app.use(async (req, res, next) => {
+  const h = req.headers.authorization || '';
+  if (!h.startsWith('Bearer ')) return next();
+  const s = verificar(h.slice(7));
+  if (!s) return next();   // token inválido ou expirado: cada rota responde 401
+  try { if (await contaValida(s)) return next(); } catch (e) { console.error('[sessão]', e.message); return next(); }
+  erro(res, 401, 'A sessão terminou. Entre outra vez.');
+});
 // para as rotas seguintes (pautas, propinas…): exige sessão válida
 function exigeSessao(req, res, next) {
   const s = sessaoDo(req);
@@ -289,7 +377,8 @@ const tentativas = new Map();
 function travao(chave, max, minutos) {
   const agora = Date.now(), jan = minutos * 60e3;
   const lista = (tentativas.get(chave) || []).filter(t => agora - t < jan);
-  lista.push(agora); tentativas.set(chave, lista);
+  if (tentativas.size > 100000) tentativas.clear();   // tecto de memória: um atacante não consegue encher o servidor de chaves
+  lista.push(agora); tentativas.set(chave, lista.length > 200 ? lista.slice(-200) : lista);
   return lista.length > max;
 }
 setInterval(() => { const agora = Date.now(); for (const [k, v] of tentativas) if (!v.some(t => agora - t < 3600e3)) tentativas.delete(k); }, 600e3).unref();
@@ -335,15 +424,16 @@ async function abrirSessao(userId, pl) {
   const escola = await resumoEscola(user['Escola']);
   if (escola && escola.estado === 'suspensa' && papel !== 'Plataforma' && !pl) { const e = new Error('O acesso desta escola está suspenso. A Direcção deve regularizar a subscrição.'); e.publico = 402; throw e; }
   mudar('user', userId, { 'Ultimo Acesso': new Date().toISOString() }).catch(() => {});
-  const plataforma = !!pl || papel === 'Plataforma';
+  // v6.8: «equipa do Gescolar» é sempre recalculado a partir da conta (papel ou email na lista PLATAFORMA_EMAILS), nunca herdado de um token antigo
+  pl = PLATAFORMA_EMAILS.includes(String(emailDoUser(user) || '').toLowerCase());
+  const plataforma = pl || papel === 'Plataforma';
   const token = assinar(Object.assign({ u: userId, e: escola ? escola.id : null, p: papel }, plataforma ? { pl: 1 } : {}));
   return { ok: true, token, nome: user['Nome Completo'] || '', papel, pagina: (papel !== 'Plataforma' && escola) ? (PAPEIS[papel] || 'registo') : (plataforma ? 'plataforma' : (PAPEIS[papel] || 'registo')), escola, plataforma, expira_dias: SESSAO_DIAS };
 }
 
 // ============================================================
-app.get('/', (req, res) => {
-  res.json({ ok: true, versao: VERSAO, ensino_geral: 'MFD, exames 6ª/9ª/12ª, transição e 2ª época', dados: SUPA ? (DADOS_OK ? 'supabase' : 'supabase (falta SUPABASE_URL ou SUPABASE_SERVICE_KEY)') : 'bubble', bubble: BUBBLE_BASE && BUBBLE_TOKEN ? 'configurado' : 'em falta', migracao: MIGRACAO.estado, migrar_chave: MIGRAR_K ? (MIGRAR_K.length >= 16 ? 'configurada (' + MIGRAR_K.length + ' caracteres)' : 'CURTA (' + MIGRAR_K.length + ' caracteres, precisa de 16)') : 'em falta', supabase: SUPA_URL && SUPA_KEY ? 'configurado' : 'em falta', sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'em falta', mozpayment: (process.env.MOZ_EMAIL && process.env.MOZ_SENHA && process.env.MOZ_WALLET) ? 'configurado' : 'em falta', c2b: MOZ_C2B_MODO === 'checkout' ? 'checkout ' + MOZ_C2B_PATH : 'directo (antigo)', b2c: MOZ_B2C_MODO === 'payout' ? MOZ_PAYOUT_PATH : 'antigo', webhook: process.env.MOZ_WEBHOOK_KEY ? 'configurado' : 'em falta', pagamentos_escolas: PAGAMENTOS_ESCOLAS ? 'ligados (M-Pesa, e-Mola e cartão)' : 'desligados (só escolas com «Pagamentos Online»)', tecnico: 'competências QNQP', sms: (process.env.SMS_TOKEN && process.env.SMS_ORIGEM) ? 'configurado' : 'em falta', email: (RESEND_KEY && MAIL_FROM) ? 'resend' : (SUPA ? 'EM FALTA (RESEND_KEY)' : 'bubble (workflow enviar-email)'), ia: process.env.OPENAI_API_KEY ? 'configurado' : 'em falta', aulas_gravadas: STREAM_OK ? 'configurado' : 'em falta', aulas_ao_vivo: AGORA_OK ? 'configurado' : 'em falta', ficheiros: BUNNY_OK ? ('bunny' + (CDN_TOKEN_KEY ? ' com links que expiram' : ' SEM CDN_TOKEN_KEY')) : (SUPA ? 'supabase storage' : 'bubble'), hora: new Date().toISOString() });
-});
+// v6.8: a página de estado só diz a versão e onde estão os dados. O diagnóstico completo (o que está configurado) é só para a equipa do Gescolar, em /pl/estado.
+app.get('/', (req, res) => { res.json({ ok: true, versao: VERSAO, dados: SUPA ? (DADOS_OK ? 'supabase' : 'supabase (por configurar)') : 'bubble', hora: new Date().toISOString() }); });
 
 // ============================================================
 //  v5.25: confirmar o email antes de criar a escola
@@ -354,7 +444,7 @@ const REGISTO_CONFIRMAR = String(process.env.REGISTO_CONFIRMAR_EMAIL || 'sim').t
 app.post('/registo-codigo', rota(async (req, res) => {
   const b = req.body || {}, email = txt(b.email, 120).toLowerCase(), nome = txt(b.nome, 120);
   if (!emailOk(email)) return erro(res, 400, 'Escreva um email válido.');
-  if (travao('reg-cod-ip|' + req.ip, 10, 30) || travao('reg-cod|' + email, 4, 30)) return erro(res, 429, 'Já enviámos vários códigos. Espere alguns minutos e tente de novo.');
+  if (travao('reg-cod-ip|' + ipDe(req), 10, 30) || travao('reg-cod|' + email, 4, 30)) return erro(res, 429, 'Já enviámos vários códigos. Espere alguns minutos e tente de novo.');
   if (await userPorEmail(email)) return erro(res, 409, 'Este email já tem conta no Gescolar. Use «Entrar» ou outro email.');
   const codigo = String(crypto.randomInt(0, 1000000)).padStart(6, '0'), pedido = crypto.randomBytes(16).toString('hex');
   const primeiro = nome ? nome.split(/\s+/)[0] : '';
@@ -398,7 +488,7 @@ app.post('/registo', async (req, res) => {
     const plano = PLANOS.includes(b.plano) ? b.plano : 'Pro';
     const adminNome = txt(b.admin_nome, 120);
 
-    if (travao('registo|' + req.ip, 8, 60)) return erro(res, 429, 'Muitas tentativas seguidas. Espere alguns minutos.');
+    if (travao('registo|' + ipDe(req), 8, 60)) return erro(res, 429, 'Muitas tentativas seguidas. Espere alguns minutos.');
     if (!emailOk(email)) return erro(res, 400, 'Escreva um email válido.');
     if (password.length < 8) return erro(res, 400, 'A palavra-passe precisa de pelo menos 8 caracteres.');
     if (nome.length < 4) return erro(res, 400, 'Escreva o nome da instituição.');
@@ -474,15 +564,15 @@ app.post('/login', async (req, res) => {
     const email = txt((req.body || {}).email, 120).toLowerCase();
     const password = String((req.body || {}).password || '');
     if (!emailOk(email) || !password) return erro(res, 400, 'Escreva o email e a palavra-passe.');
-    if (travao('login|' + email, 8, 15) || travao('login-ip|' + req.ip, 30, 15)) return erro(res, 429, 'Muitas tentativas. Espere 15 minutos ou recupere a palavra-passe.');
+    if (travao('login|' + email, 8, 15) || travao('login-ip|' + ipDe(req), 30, 15)) return erro(res, 429, 'Muitas tentativas. Espere 15 minutos ou recupere a palavra-passe.');
 
     let userId;
     try {
       const r = await workflow('login', { email, password });
       userId = r && r.response && r.response.user_id;
     } catch (e) {
-      if (e.semSenha) return erro(res, 401, 'O Gescolar mudou de sistema e, por segurança, cada conta cria uma nova palavra-passe. Clique em «Esqueci a palavra-passe» e siga os passos.');
-      if (e.status === 400 || e.status === 401) return erro(res, 401, 'Email ou palavra-passe incorrectos.');
+      if (e.semSenha) return erro(res, 401, 'Email ou palavra-passe incorrectos. Se não se lembra da palavra-passe, clique em «Esqueci a palavra-passe».');
+      if (e.status === 400 || e.status === 401) return erro(res, 401, 'Email ou palavra-passe incorrectos. Se não se lembra da palavra-passe, clique em «Esqueci a palavra-passe».');
       throw e;
     }
     if (!userId) throw new Error('login não devolveu user_id');
@@ -2162,7 +2252,7 @@ app.post('/acesso-codigo', rota(async (req, res) => {
   if (!SESSION_SECRET) return erro(res, 500, 'O servidor ainda não está configurado (SESSION_SECRET).');
   const b = req.body || {};
   const tipo = b.tipo === 'estudante' ? 'estudante' : b.tipo === 'professor' ? 'professor' : 'encarregado';
-  if (travao('acesso-ip|' + req.ip, 12, 15)) return erro(res, 429, 'Muitos pedidos seguidos. Espere 15 minutos.');
+  if (travao('acesso-ip|' + ipDe(req), 12, 15)) return erro(res, 429, 'Muitos pedidos seguidos. Espere 15 minutos.');
   const esc = await escolaPorCodigo(b.escola);
   if (!esc) return erro(res, 404, 'Não encontrámos essa escola. Confirme o código da escola com a secretaria.');
   if (esc['Estado'] === 'suspensa') return erro(res, 402, 'O acesso desta escola está suspenso. Fale com a escola.');
@@ -3828,6 +3918,14 @@ function exigePlataforma(req, res, next) {
   req.sessao = s; next();
 }
 const ONLINE = m => ['mpesa', 'emola', 'cartao'].includes(String(m || '').toLowerCase());
+// v6.8: diagnóstico do servidor (o que está configurado no Render), só para a equipa do Gescolar. Nunca mostra os valores, só «configurado» ou «em falta».
+app.post('/pl/estado', exigePlataforma, rota(async (req, res) => {
+  const tem = (...ks) => ks.every(k => !!process.env[k]) ? 'configurado' : 'em falta';
+  res.json({ ok: true, versao: VERSAO, dados: SUPA ? 'supabase' : 'bubble', supabase: tem('SUPABASE_URL', 'SUPABASE_SERVICE_KEY'), sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'CURTO ou em falta (mínimo 32 caracteres)',
+    mozpayment: tem('MOZ_EMAIL', 'MOZ_SENHA', 'MOZ_WALLET'), webhook: tem('MOZ_WEBHOOK_KEY'), sms: tem('SMS_TOKEN', 'SMS_ORIGEM'), email: tem('RESEND_KEY', 'MAIL_FROM'), ia: tem('OPENAI_API_KEY'),
+    ficheiros: BUNNY_OK ? 'bunny' : (SUPA ? 'supabase storage (links protegidos)' : 'bubble'), migracao: MIGRAR_ACTIVA ? 'LIGADA (desligue: apague MIGRAR_ACTIVA)' : 'desligada',
+    bubble_antigo: (process.env.BUBBLE_TOKEN ? 'AINDA no Render: apague BUBBLE_BASE e BUBBLE_TOKEN' : 'removido'), limites: { sem_sessao_por_ip: LIMITE_ANON, por_sessao: LIMITE_SESSAO, com_sessao_por_ip: LIMITE_IP }, hora: new Date().toISOString() });
+}));
 app.post('/pl/resumo', exigePlataforma, rota(async (req, res) => {
   const [escolas, pags, subs, trs0, ests, insc, users] = await Promise.all([procurarTodos('escola', [], 5000), procurarTodos('pagamento', [], 50000), procurarTodos('subscricao', [], 20000), procurarTodos('transferencia', [], 20000), procurarTodos('estudante', [], 100000),
     procurarTodos('inscricaoonline', [], 50000).catch(() => []), procurarTodos('user', [], 20000).catch(() => [])]);
@@ -4029,12 +4127,15 @@ const emailDoUser = u => (u && u['authentication'] && u['authentication']['email
 app.post('/senha-pedir', rota(async (req, res) => {
   const email = txt((req.body || {}).email, 120).toLowerCase();
   if (!emailOk(email)) return erro(res, 400, 'Escreva o email da sua conta.');
-  if (travao('senha-ip|' + req.ip, 10, 15) || travao('senha|' + email, 3, 15)) return erro(res, 429, 'Muitos pedidos seguidos. Espere 15 minutos.');
+  if (travao('senha-ip|' + ipDe(req), 10, 15) || travao('senha|' + email, 3, 15)) return erro(res, 429, 'Muitos pedidos seguidos. Espere 15 minutos.');
   const u = await userPorEmail(email);
-  if (!u) return erro(res, 404, 'Não encontrámos nenhuma conta com este email.');
-  if (u['Activo'] === false) return erro(res, 403, 'Esta conta está desactivada. Fale com a Direcção da escola.');
-  const tel = tel9(u['Telefone']);
   const codigo = String(crypto.randomInt(0, 1000000)).padStart(6, '0'), pedido = crypto.randomBytes(16).toString('hex');
+  // v6.8: a resposta é igual quer a conta exista quer não, para ninguém conseguir descobrir que emails têm conta no Gescolar
+  if (!u || u['Activo'] === false) {
+    pedidosAcesso.set(pedido, { tipo: 'senha', id: '', email, hash: hashCodigo(pedido + crypto.randomBytes(8).toString('hex')), exp: Date.now() + 600e3, tent: 0 });
+    return res.json({ ok: true, pedido, destino: 'o contacto associado a essa conta, se ela existir' });
+  }
+  const tel = tel9(u['Telefone']);
   // v5.25: por SMS (gasta um crédito da escola); sem telemóvel ou sem SMS, vai para o email da conta
   let destino = '';
   if (tel.length === 9) {
@@ -4119,7 +4220,7 @@ app.post('/equipa-estado', exigeSoDireccao, rota(async (req, res) => {
   if (id === req.sessao.u) return erro(res, 400, 'Não pode desactivar a sua própria conta.');
   const u = await obter('user', id).catch(() => null);
   if (!u || u['Escola'] !== req.escola) return erro(res, 404, 'Utilizador não encontrado.');
-  await mudar('user', id, { 'Activo': !!b.activo });
+  await mudar('user', id, Object.assign({ 'Activo': !!b.activo }, b.activo ? {} : { 'Sessoes Desde': new Date().toISOString() })); esquecerConta(id);   // v6.8: desactivar corta o acesso de imediato
   res.json({ ok: true, activo: !!b.activo });
 }));
 
@@ -5251,7 +5352,7 @@ async function linkDaEscola(sub, codigo) {
 }
 app.post('/pub/link', rota(async (req, res) => {
   const b = req.body || {};
-  if (travao('pub-link|' + req.ip, 60, 10)) return erro(res, 429, 'Muitos pedidos seguidos. Espere alguns minutos.');
+  if (travao('pub-link|' + ipDe(req), 60, 10)) return erro(res, 429, 'Muitos pedidos seguidos. Espere alguns minutos.');
   const { esc, l } = await linkDaEscola(b.escola, b.link);
   if (!esc || !l) return erro(res, 404, 'Este link de inscrição não existe. Confirme o endereço com a escola.');
   const n = await contarInscritos(esc._id, l), sit0 = situacaoLink(l, n.validas), cfgM = configMatriculas(esc);
@@ -5270,7 +5371,7 @@ async function confirmarInscricaoSMS(i, l, esc) {
 }
 app.post('/pub/inscrever', rota(async (req, res) => {
   const b = req.body || {};
-  if (travao('pub-insc|' + req.ip, 8, 30)) return erro(res, 429, 'Muitas inscrições seguidas a partir desta ligação. Espere meia hora.');
+  if (travao('pub-insc|' + ipDe(req), 8, 30)) return erro(res, 429, 'Muitas inscrições seguidas a partir desta ligação. Espere meia hora.');
   const { esc, l } = await linkDaEscola(b.escola, b.link);
   if (!esc || !l) return erro(res, 404, 'Este link de inscrição não existe.');
   const n = await contarInscritos(esc._id, l), sit = situacaoLink(l, n.validas);
@@ -5739,8 +5840,30 @@ async function apagarFicheiroBunny(caminho) {
   if (!r.ok && r.status !== 404) console.error('[bunny] apagar', r.status);
 }
 // link para abrir o ficheiro: com CDN_TOKEN_KEY é assinado e expira (Token Authentication do Bunny)
+// v6.8: os ficheiros guardados no Supabase deixam de ter endereço público fixo. O servidor entrega uma ligação assinada (HMAC) que expira em LINK_HORAS;
+//   quem a abre é reencaminhado para um endereço do Supabase que vale 5 minutos. Assim o bucket «ficheiros» pode (e deve) ficar PRIVADO.
+const ESTE_SERVIDOR = String(process.env.RENDER_EXTERNAL_URL || process.env.SELF_URL || 'https://gescolar-proxy.onrender.com').replace(/\/+$/, '');
+const PREFIXO_SUPA = () => SUPA_URL + '/storage/v1/object/public/ficheiros/';
+function linkProtegido(caminho) {
+  const corpo = b64(JSON.stringify({ c: caminho, x: Date.now() + LINK_HORAS * 3600e3 }));
+  return ESTE_SERVIDOR + '/f/' + corpo + '.' + crypto.createHmac('sha256', SESSION_SECRET + '|ficheiro').update(corpo).digest('base64url');
+}
+app.get('/f/:t', rota(async (req, res) => {
+  const [corpo, sig] = String(req.params.t || '').split('.');
+  const certo = corpo ? crypto.createHmac('sha256', SESSION_SECRET + '|ficheiro').update(corpo).digest('base64url') : '';
+  if (!corpo || !sig || SESSION_SECRET.length < 32 || sig.length !== certo.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(certo))) return erro(res, 404, 'Ficheiro não encontrado.');
+  let d; try { d = JSON.parse(Buffer.from(corpo, 'base64url').toString()); } catch (e) { return erro(res, 404, 'Ficheiro não encontrado.'); }
+  if (!d || !d.c || !/^[\w.\-/]{3,200}$/.test(d.c) || d.c.includes('..')) return erro(res, 404, 'Ficheiro não encontrado.');
+  if (!(d.x > Date.now())) return erro(res, 410, 'Esta ligação expirou. Abra o ficheiro outra vez a partir do Gescolar.');
+  const r = await fetch(SUPA_URL + '/storage/v1/object/sign/ficheiros/' + d.c, { method: 'POST', headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ expiresIn: 300 }), signal: AbortSignal.timeout(15000) });
+  const j = await r.json().catch(() => null), u = j && (j.signedURL || j.signedUrl);
+  if (!r.ok || !u) { console.error('[ficheiro] assinatura', r.status); return erro(res, 404, 'Ficheiro não encontrado.'); }
+  res.setHeader('Content-Security-Policy', "default-src 'none'");
+  res.redirect(302, SUPA_URL + '/storage/v1' + (u.startsWith('/') ? u : '/' + u));
+}));
 function linkFicheiro(guardado) {
   if (!guardado) return '';
+  if (SUPA_URL && guardado.startsWith(PREFIXO_SUPA())) return linkProtegido(guardado.slice(PREFIXO_SUPA().length));
   if (!guardado.startsWith('/')) return guardado;          // ficheiros antigos guardados no Bubble (5.14)
   const path = caminhoUrl(guardado), base = 'https://' + CDN_HOST + path;
   if (!CDN_TOKEN_KEY) return base;
@@ -6553,6 +6676,9 @@ async function migrarTudo() {
   } catch (e) { MIGRACAO.estado = 'erro'; MIGRACAO.erro = String(e.message).slice(0, 300); console.error('[migrar]', e.message); }
   MIGRACAO.fim = new Date().toISOString();
 }
+// v6.8: a migração do Bubble já foi feita. As duas rotas ficam desligadas, a não ser que o Render tenha MIGRAR_ACTIVA=sim.
+const MIGRAR_ACTIVA = /^(sim|1|true)$/i.test(String(process.env.MIGRAR_ACTIVA || ''));
+app.use(['/migrar-bubble', '/migrar-estado'], (req, res, next) => MIGRAR_ACTIVA ? next() : erro(res, 404, 'Rota não encontrada.'));
 app.post('/migrar-bubble', (req, res) => {
   if (!chaveMigrarOk((req.body || {}).chave, req)) return erro(res, 403, 'Sem autorização: entre na Plataforma como administrador, ou use a MIGRAR_CHAVE do Render.');
   if (!BUBBLE_BASE || !BUBBLE_TOKEN) return erro(res, 400, 'Para migrar, o Render precisa ainda de BUBBLE_BASE e BUBBLE_TOKEN.');
@@ -6567,5 +6693,8 @@ app.post('/migrar-estado', (req, res) => {
 });
 
 app.use((req, res) => erro(res, 404, 'Rota não encontrada.'));
+// último recurso: qualquer erro que escape não mostra nada do servidor
+app.use((err, req, res, next) => { console.error('[erro]', req.path, err && err.message); if (res.headersSent) return; res.status(500).json({ ok: false, erro: 'Não foi possível concluir. Tente de novo.' }); });
+process.on('unhandledRejection', e => console.error('[promessa sem tratamento]', e && e.message));
 app.listen(PORT, () => console.log(VERSAO + ' (' + DADOS + ') a ouvir na porta ' + PORT));
 
