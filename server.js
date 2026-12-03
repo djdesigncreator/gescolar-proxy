@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.5.0';
+const VERSAO = 'gescolar-proxy 6.6.1';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -323,7 +323,7 @@ async function resumoEscola(id) {
     id: e._id, nome: e['Nome'], subdominio: e['Subdominio'], estado: e['Estado'], plano: e['Plano'],
     niveis: (e['Niveis'] || []).map(n => CODIGO_NIVEL[n] || n), ano: e['Ano Lectivo'], teste_ate: e['Teste Ate'] || null, valida_ate: e['Valida Ate'] || null,
     situacao: situacaoEscola(e), sms: creditosDe(e), pagamentos_online: pagamentosOnline(e), ano_matricula: e['Ano Matricula'] || e['Ano Lectivo'] || '', modelo_tecnico: modeloTecnico(e),
-    regras: { dia_limite: e['Dia Limite'], multa: e['Multa Percent'], multa_max: e['Multa Max'], aprovacao: e['Nota Aprovacao'], dispensa: e['Nota Dispensa'], formula: e['Formula Media'], admissao: e['Nota Admissao'], peso_exame: e['Peso Exame'] }
+    regras: { dia_limite: e['Dia Limite'], multa: e['Multa Percent'], multa_max: e['Multa Max'], multa_tipo: e['Multa Tipo'] === 'fixo' ? 'fixo' : 'percent', multa_valor: Number(e['Multa Valor'] || 0), multa_valor_max: Number(e['Multa Valor Max'] || 0), multa_modo: e['Multa Modo'] === 'unica' ? 'unica' : 'mes', aprovacao: e['Nota Aprovacao'], dispensa: e['Nota Dispensa'], formula: e['Formula Media'], admissao: e['Nota Admissao'], peso_exame: e['Peso Exame'] }
   };
 }
 const PLATAFORMA_EMAILS = (process.env.PLATAFORMA_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
@@ -585,7 +585,7 @@ function cicloDe(nivel, classe) {
 const AREAS_ESG2 = ['Comunicação e Ciências Sociais', 'Matemática e Ciências Naturais', 'Artes Visuais e Cénicas'];
 const GRAUS = {
   TEC: [{ g: 'Básico', anos: 3, d: 'Depois da 6ª/7ª classe' }, { g: 'Médio', anos: 3, d: 'Depois da 9ª/10ª classe ou do básico' },
-        { g: 'CV3', anos: 1, d: 'Certificado Vocacional 3 (QNQP)' }, { g: 'CV4', anos: 1, d: 'Certificado Vocacional 4 (QNQP)' }, { g: 'CV5', anos: 1, d: 'Certificado Vocacional 5 (QNQP)' }],
+        { g: 'CV3', anos: 1, d: 'Certificado Vocacional 3 (QNQP)' }, { g: 'CV4', anos: 1, d: 'Certificado Vocacional 4 (QNQP)' }, { g: 'CV5', anos: 1, d: 'Certificado Vocacional 5 (QNQP)' }, { g: 'Curta duração', anos: 1, d: 'dias, semanas ou meses' }],
   SUP: [{ g: 'Licenciatura', anos: 4, d: '1º ciclo · 180 a 240 créditos' }, { g: 'Mestrado', anos: 2, d: '2º ciclo' }, { g: 'Doutoramento', anos: 3, d: '3º ciclo' }, { g: 'Pós-graduação', anos: 1, d: 'Curso de curta duração' }]
 };
 const TIPOS_MODULO = ['Geral', 'Vocacional', 'Específico', 'Estágio'];
@@ -599,7 +599,8 @@ function niveisValidos(niveis) {
   return null;
 }
 const cursoEnsinoOut = c => ({ id: c._id, nome: c['Nome'] || '', sigla: c['Sigla'] || '', nivel: CODIGO_NIVEL[c['Nivel']] || c['Nivel'] || '', grau: c['Grau'] || '', area: c['Area'] || '',
-  duracao: Number(c['Duracao'] || 0) || 1, propina: Number(c['Propina Mensal'] || 0), coordenador: c['Coordenador'] || '', avaliacao: avaliacaoCurso(c) });
+  duracao: Number(c['Duracao'] || 0) || 1, propina: Number(c['Propina Mensal'] || 0), coordenador: c['Coordenador'] || '', avaliacao: avaliacaoCurso(c),
+  regime: regimeCurso(c), duracao_curta: duracaoCurta(c), taxa_repeticao: Number(c['Taxa Repeticao'] || 0), taxa_inscricao: taxaInscricaoCurso(c) });
 app.post('/ensino-cursos', exigeDireccao, rota(async (req, res) => {
   const f = daEscola(req.escola);
   const [cs, ts] = await Promise.all([procurarTodos('curso', f).catch(() => []), procurarTodos('turma', f)]);
@@ -621,10 +622,17 @@ app.post('/ensino-curso-guardar', exigeDireccao, rota(async (req, res) => {
   if (nome.length < 3) return erro(res, 400, 'Escreva o nome do curso, por exemplo «Contabilidade e Gestão».');
   const grau = (GRAUS[nivel].find(g => g.g === b.grau) || {}).g;
   if (!grau) return erro(res, 400, 'Escolha o nível do curso (' + GRAUS[nivel].map(g => g.g).join(', ') + ').');
-  const dur = Math.round(num(b.duracao, 0));
-  if (dur < 1 || dur > 7) return erro(res, 400, 'A duração do curso vai de 1 a 7 anos.');
+  const regime = b.regime === 'semestral' ? 'semestral' : b.regime === 'curto' ? 'curto' : 'anual';
+  // curta duração: um só período; a duração real fica em Duracao Curta (número) e Duracao Unidade (dias | semanas | meses)
+  const curtaN = Math.round(num(b.duracao_curta, 0)), curtaU = UNID_CURTA[b.duracao_unidade] ? b.duracao_unidade : 'dias';
+  if (regime === 'curto' && (curtaN < 1 || curtaN > (curtaU === 'dias' ? 365 : curtaU === 'semanas' ? 52 : 11))) return erro(res, 400, 'Escreva a duração do curso: de 1 a 365 dias, de 1 a 52 semanas ou de 1 a 11 meses.');
+  const dur = regime === 'curto' ? 1 : Math.round(num(b.duracao, 0));
+  if (regime === 'semestral' ? (dur < 1 || dur > 14) : (dur < 1 || dur > 7)) return erro(res, 400, regime === 'semestral' ? 'A duração do curso vai de 1 a 14 semestres.' : 'A duração do curso vai de 1 a 7 anos.');
+  const txRep = Math.max(0, Math.round(num(b.taxa_repeticao, 0))), txInsc = (b.taxa_inscricao === '' || b.taxa_inscricao === null || b.taxa_inscricao === undefined) ? '' : Math.max(0, Math.round(num(b.taxa_inscricao, 0)));
+  if (txRep > 500000 || (txInsc !== '' && txInsc > 500000)) return erro(res, 400, 'O valor da taxa parece demasiado alto. Verifique.');
+  if (txInsc !== '' && txInsc > 0 && txInsc < MOZ_MIN) return erro(res, 400, 'A taxa de inscrição do curso tem de ser 0 (gratuito) ou pelo menos ' + MOZ_MIN + ' MT.');
   const campos = { 'Escola': req.escola, 'Nome': nome, 'Sigla': (txt(b.sigla, 10) || nome.split(/\s+/).filter(p => p.length > 2).map(p => p[0]).join('').slice(0, 5)).toUpperCase(),
-    'Nivel': NIVEIS[nivel], 'Grau': grau, 'Area': txt(b.area, 80), 'Duracao': dur, 'Propina Mensal': Math.max(0, num(b.propina, 0)), 'Coordenador': txt(b.coordenador, 40), 'Activo': true };
+    'Nivel': NIVEIS[nivel], 'Grau': grau, 'Area': txt(b.area, 80), 'Duracao': dur, 'Regime': regime, 'Duracao Curta': regime === 'curto' ? curtaN : 0, 'Duracao Unidade': regime === 'curto' ? curtaU : '', 'Taxa Repeticao': txRep, 'Taxa Inscricao': txInsc, 'Propina Mensal': Math.max(0, num(b.propina, 0)), 'Coordenador': txt(b.coordenador, 40), 'Activo': true };
   let id = b.id ? String(b.id) : null;
   // v5.29: técnico → avaliação por competências (QNQP) ou clássica 0–20 (frequência e exame). Campo «Avaliacao» só se grava quando é «classica» ou já existia.
   const cAntigo = id ? await daMinhaEscola('curso', id, req.escola) : null;
@@ -636,7 +644,7 @@ app.post('/ensino-curso-guardar', exigeDireccao, rota(async (req, res) => {
   if (id) {
     const ts = await procurarTodos('turma', [{ key: 'Escola', constraint_type: 'equals', value: req.escola }, { key: 'Curso', constraint_type: 'equals', value: id }]);
     const maior = Math.max(0, ...ts.filter(t => t['Activa'] !== false).map(t => Number(t['Ano Curso'] || 0)));
-    if (maior > dur) return erro(res, 400, 'Há turmas no ' + maior + 'º ano. A duração não pode ser menor do que ' + maior + ' anos.');
+    if (maior > dur) return erro(res, 400, regime === 'curto' ? 'Este curso tem turmas no ' + maior + 'º período. Um curso de curta duração só tem um período: mude primeiro essas turmas.' : 'Há turmas no ' + maior + 'º ' + (regime === 'semestral' ? 'semestre' : 'ano') + '. A duração não pode ser menor do que ' + maior + '.');
     await mudar('curso', id, campos);
   } else id = await criar('curso', campos);
   res.json({ ok: true, id });
@@ -710,8 +718,8 @@ app.post('/turma-guardar', exigeDireccao, rota(async (req, res) => {
     if (!curso || curso['Activo'] === false || curso['Nivel'] !== NIVEIS[nivel]) return erro(res, 400, 'Escolha o curso da turma.');
     ano = Math.round(num(b.ano, 0));
     const dur = Number(curso['Duracao'] || 1);
-    if (ano < 1 || ano > dur) return erro(res, 400, 'O curso ' + curso['Nome'] + ' tem ' + dur + ' ano(s). Escolha um ano de 1 a ' + dur + '.');
-    classe = ano + 'º ano';
+    if (ano < 1 || ano > dur) return erro(res, 400, regimeCurso(curso) === 'curto' ? 'O curso ' + curso['Nome'] + ' é de curta duração: tem um só período.' : 'O curso ' + curso['Nome'] + ' tem ' + dur + ' ' + palavraPeriodo(curso) + '(s). Escolha de 1 a ' + dur + '.');
+    classe = periodoCurso(curso, ano);
   }
   let discs = Array.isArray(b.disciplinas) ? b.disciplinas.map(String) : null;
   if (!discs) { // por defeito: as disciplinas da classe (ou do curso e ano)
@@ -761,7 +769,7 @@ app.post('/disciplina-guardar', exigeDireccao, rota(async (req, res) => {
     const c = await daMinhaEscola('curso', String(b.curso || ''), req.escola).catch(() => null);
     if (!c || c['Activo'] === false || c['Nivel'] !== NIVEIS[nivel]) return erro(res, 400, nivel === 'TEC' ? 'Escolha o curso.' : 'Escolha o curso desta cadeira.');
     const ano = Math.round(num(b.ano, 0)), dur = Number(c['Duracao'] || 1);
-    if (ano < 1 || ano > dur) return erro(res, 400, 'Escolha o ano (1 a ' + dur + ').');
+    if (ano < 1 || ano > dur) return erro(res, 400, regimeCurso(c) === 'curto' ? 'Este curso é de curta duração: tem um só período.' : 'Escolha o ' + palavraPeriodo(c) + ' (1 a ' + dur + ').');
     campos['Curso'] = c._id; campos['Ano Curso'] = ano;
     if (nivel === 'SUP') { const sm = Math.round(num(b.semestre, 0)); if (![1, 2].includes(sm)) return erro(res, 400, 'Escolha o semestre (1º ou 2º).'); campos['Semestre'] = sm; }
     if (nivel === 'TEC') {
@@ -891,6 +899,7 @@ function configMatriculas(e) {
     abertas: !e || e['Matriculas Abertas'] !== false,
     turma_max: Math.max(1, Number((e && e['Turma Max']) || 40)),
     turmas_auto: !e || e['Turmas Auto'] !== false,
+    aviso_vagas: avisoVagas(e),
     docs: docs && typeof docs === 'object' && !Array.isArray(docs) ? docs : DOCS_MATRICULA
   };
 }
@@ -933,7 +942,7 @@ const docsOut = docs => Object.fromEntries(Object.entries(docs || {}).map(([k, v
 // ---------- turmas automáticas ----------
 const ativoEst = e => (e['Estado'] || 'activo') === 'activo';
 function nomeTurmaAuto(nivel, classe, curso, ano, n) {
-  if (curso) return (curso['Sigla'] || curso['Nome']) + ' ' + ano + 'º ano - Turma ' + n;
+  if (curso) return (curso['Sigla'] || curso['Nome']) + (regimeCurso(curso) === 'curto' ? '' : ' ' + periodoCurso(curso, ano)) + ' - Turma ' + n;
   if (nivel === 'ESC') return (classe === 'Berçário' ? 'Berçário' : 'Sala dos ' + classe) + ' - Turma ' + n;
   return classe + ' Classe - Turma ' + n;
 }
@@ -950,10 +959,10 @@ async function escolherTurma(escolaId, alvo, anoLectivo, cfg) {
     doGrupo.sort((a, b) => (numTurma(a['Nome']) || 999) - (numTurma(b['Nome']) || 999) || String(a['Nome']).localeCompare(String(b['Nome']), 'pt', { numeric: true }));
     const livre = doGrupo.find(t => ocup(t._id) < (Number(t['Capacidade']) || cfg.turma_max));
     if (livre) return { turma: livre, criada: false };
-    const qual = alvo.curso ? alvo.curso['Nome'] + ' ' + alvo.ano + 'º ano' : (alvo.nivel === 'ESC' ? 'sala dos ' + alvo.classe : alvo.classe + ' classe');
+    const qual = alvo.curso ? alvo.curso['Nome'] + (regimeCurso(alvo.curso) === 'curto' ? '' : ' ' + periodoCurso(alvo.curso, alvo.ano)) : (alvo.nivel === 'ESC' ? 'sala dos ' + alvo.classe : alvo.classe + ' classe');
     if (!cfg.turmas_auto) throw pub(doGrupo.length ? 'Todas as turmas da ' + qual + ' estão cheias. Aumente a capacidade ou crie outra turma.' : 'Ainda não há turma da ' + qual + ' para ' + anoLectivo + '. Crie a turma primeiro.');
     const n = Math.max(doGrupo.length, ...doGrupo.map(t => numTurma(t['Nome']))) + 1;
-    const classe = alvo.curso ? alvo.ano + 'º ano' : alvo.classe;
+    const classe = alvo.curso ? periodoCurso(alvo.curso, alvo.ano) : alvo.classe;
     const modelo = doGrupo[doGrupo.length - 1];
     const todas = await procurarTodos('disciplina', f);
     const campos = { 'Escola': escolaId, 'Nome': nomeTurmaAuto(alvo.nivel, alvo.classe, alvo.curso, alvo.ano, n), 'Nivel': nv, 'Classe': classe,
@@ -985,6 +994,58 @@ async function avisarTurmaNova(escolaId, nova, cheia, cfg, qual) {
     { nota: 'Recebe este aviso porque a criação automática de turmas está ligada. Pode desligá-la em Matrículas → Configuração.' }];
   return enviarEmail(para, 'Gescolar: nova turma criada · ' + nova['Nome'], emailGescolar(escNome, 'Nova turma criada', blocos), textoDeBlocos('Nova turma criada', blocos));
 }
+// v6.6: quando faltam poucas vagas (por defeito 5) para encher as turmas de uma classe ou de um curso, a Direcção é avisada por email e por SMS
+//   para criar outra turma a tempo. Conta os alunos matriculados e as inscrições online ainda por matricular. Um aviso por limiar (5 e 0), no máximo de 6 em 6 horas.
+//   Escola → Aviso Vagas (number; 0 desliga). Render: nada a configurar.
+const avisoVagas = e => { const n = Number(e && e['Aviso Vagas']); return (e && e['Aviso Vagas'] !== undefined && e['Aviso Vagas'] !== null && e['Aviso Vagas'] !== '' && n >= 0) ? Math.min(50, Math.round(n)) : 5; };
+async function vagasDoGrupo(escolaId, g, anoLectivo, cfg) {
+  // g: { nivel, classe } ou { nivel, curso (id), ano }
+  const f = daEscola(escolaId);
+  const [turmas, ests, insc] = await Promise.all([procurarTodos('turma', f), procurarTodos('estudante', f), procurarTodos('inscricaoonline', f, 10000).catch(() => [])]);
+  const doGrupo = t => t['Activa'] !== false && String(t['Ano Lectivo'] || anoLectivo) === String(anoLectivo) && (g.curso ? (t['Curso'] === g.curso && Number(t['Ano Curso'] || 1) === Number(g.ano || 1))
+    : ((CODIGO_NIVEL[t['Nivel']] || t['Nivel']) === g.nivel && !t['Curso'] && classeNorm(g.nivel, t['Classe']) === g.classe));
+  const ts = turmas.filter(doGrupo);
+  if (!ts.length) return null;
+  const ids = new Set(ts.map(t => t._id));
+  const cap = ts.reduce((a, t) => a + (Number(t['Capacidade']) || cfg.turma_max), 0);
+  const ocup = ests.filter(e => ativoEst(e) && ids.has(e['Turma'])).length;
+  const espera = insc.filter(i => ['paga', 'pendente'].includes(i['Estado'] || 'pendente') && !i['Estudante'] && (g.curso ? (i['Curso'] === g.curso && Number(i['Ano Curso'] || 1) === Number(g.ano || 1)) : (!i['Curso'] && classeNorm(g.nivel, i['Classe']) === g.classe))).length;
+  return { turmas: ts.length, capacidade: cap, matriculados: ocup, inscritos: espera, restantes: cap - ocup - espera };
+}
+async function avisarPoucasVagas(escolaId, g, anoLectivo, origem) {
+  try {
+    const esc = await obter('escola', escolaId), cfg = configMatriculas(esc), limiar = avisoVagas(esc);
+    if (!limiar) return null;
+    const v = await vagasDoGrupo(escolaId, g, anoLectivo, cfg);
+    if (!v || v.restantes > limiar) return v;
+    const degrau = v.restantes <= 0 ? 0 : limiar;   // um aviso ao chegar ao limiar e outro quando enche
+    if (travao('vagas|' + escolaId + '|' + (g.curso ? g.curso + '|' + g.ano : g.nivel + '|' + g.classe) + '|' + anoLectivo + '|' + degrau, 1, 6 * 60)) return v;
+    let qual;
+    if (g.curso) { const c = await obter('curso', g.curso).catch(() => null); qual = ((c && c['Nome']) || 'curso') + ' · ' + periodoCurso(c, Number(g.ano || 1)); }
+    else qual = g.nivel === 'ESC' ? (g.classe === 'Berçário' ? 'Berçário' : 'Sala dos ' + g.classe) : g.classe + ' Classe';
+    const users = await procurarTodos('user', daEscola(escolaId), 200).catch(() => []);
+    const dirs = users.filter(u => u['Papel'] === 'Direccao' && u['Activo'] !== false).sort((a, b) => String(a['Created Date'] || '').localeCompare(String(b['Created Date'] || '')));
+    const para = (dirs.map(emailDoUser).filter(Boolean)[0]) || esc['Email'] || '';
+    const tel = [dirs.map(u => tel9(u['Telefone'] || u['Telemovel'] || '')).filter(t => t.length === 9)[0], tel9(esc['Telefone'] || '')].filter(t => t && t.length === 9)[0] || '';
+    const frase = v.restantes <= 0 ? 'As turmas de ' + qual + ' (' + anoLectivo + ') estão cheias: ' + v.capacidade + ' lugares, ' + v.matriculados + ' matriculados e ' + v.inscritos + ' inscritos à espera.'
+      : 'Faltam ' + v.restantes + ' vaga(s) para encher ' + (v.turmas === 1 ? 'a turma' : 'as ' + v.turmas + ' turmas') + ' de ' + qual + ' (' + anoLectivo + '): ' + v.capacidade + ' lugares, ' + v.matriculados + ' matriculados e ' + v.inscritos + ' inscritos à espera.';
+    const out = { email: false, sms: false };
+    if (para) {
+      const blocos = [{ p: frase }, { p: 'Crie já outra turma para não parar as inscrições' + (cfg.turmas_auto ? ' (a criação automática está ligada: se não criar, o Gescolar cria a turma seguinte na próxima matrícula).' : ' (a criação automática de turmas está desligada).') },
+        { botao: 'Abrir Cursos e turmas', link: linkPagina('direccao') + '#turmas' }, { nota: 'Aviso enviado depois de uma ' + (origem === 'online' ? 'inscrição online' : 'matrícula') + '. Pode mudar o número de vagas que dispara o aviso em Matrículas → Configuração.' }];
+      const titulo = v.restantes <= 0 ? 'Turmas cheias · ' + qual : 'Faltam ' + v.restantes + ' vagas · ' + qual;
+      const r = await enviarEmail(para, 'Gescolar: ' + titulo, emailGescolar(esc['Nome'] || 'a sua escola', titulo, blocos), textoDeBlocos(titulo, blocos)).catch(() => null);
+      out.email = !!(r && r.ok !== false);
+    }
+    if (tel) {
+      const semAcento = t => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      const r = await smsEscola(escolaId, [tel], semAcento((esc['Nome'] || 'Gescolar') + ': ' + (v.restantes <= 0 ? 'turmas de ' + qual + ' cheias' : 'faltam ' + v.restantes + ' vagas em ' + qual) + '. Crie outra turma na area da Direccao.')).catch(() => ({ ok: false }));
+      out.sms = !!(r && r.ok);
+    }
+    console.log('[vagas] ' + escolaId + ' ' + qual + ' restantes=' + v.restantes + ' email=' + out.email + ' sms=' + out.sms);
+    return Object.assign(v, { avisado: out });
+  } catch (e) { console.error('[vagas]', e.message); return null; }
+}
 // resolve classe/curso a partir do pedido (ou da turma escolhida)
 async function alvoDe(escolaId, b) {
   const nivel = String(b.nivel || '').toUpperCase();
@@ -993,7 +1054,7 @@ async function alvoDe(escolaId, b) {
     const curso = await daMinhaEscola('curso', String(b.curso || ''), escolaId).catch(() => null);
     if (!curso || curso['Activo'] === false) throw pub('Escolha o curso.');
     const ano = Math.round(num(b.ano, 1)) || 1;
-    if (ano < 1 || ano > Number(curso['Duracao'] || 1)) throw pub('Escolha o ano do curso.');
+    if (ano < 1 || ano > Number(curso['Duracao'] || 1)) throw pub('Escolha o ' + palavraPeriodo(curso) + ' do curso.');
     return { nivel, curso, ano };
   }
   throw pub('Escolha o nível de ensino.');
@@ -1033,7 +1094,14 @@ async function matricularCore(escolaId, b) {
     if (rep && !b.forcar) { const e = pub('Já existe um estudante activo com o nome ' + rep['Nome'] + ' (nº ' + (rep['Numero'] || '') + '). Se for outra pessoa, confirme para matricular na mesma.'); e.publico = 409; e.repetido = true; throw e; }
     const { encId, encTel } = await encarregadoDe(escolaId, b, !superior);
     const maior = ests.map(e => String(e['Numero'] || '')).filter(n => n.startsWith(anoLectivo + '-')).map(n => parseInt(n.split('-')[1], 10) || 0).reduce((a, c) => Math.max(a, c), 0);
-    const numero = anoLectivo + '-' + String(maior + 1).padStart(4, '0');
+    // v6.6: a secretaria pode escrever o código do estudante à mão (ex.: o número do processo antigo). Vazio = automático (ano-0001).
+    const manual = txt(b.numero, 20).toUpperCase().replace(/\s+/g, '');
+    if (manual) {
+      if (!/^[A-Z0-9][A-Z0-9./-]{1,19}$/.test(manual)) throw pub('O código do estudante só pode ter letras, números, ponto, traço e barra (2 a 20 caracteres).');
+      const dono = ests.find(e => String(e['Numero'] || '').toUpperCase() === manual);
+      if (dono) { const e = pub('O código ' + manual + ' já pertence a ' + (dono['Nome'] || 'outro estudante') + '. Escolha outro ou deixe vazio para ser automático.'); e.publico = 409; throw e; }
+    }
+    const numero = manual || (anoLectivo + '-' + String(maior + 1).padStart(4, '0'));
     const classeDocs = turma['Curso'] ? '' : classeNorm(nivel, turma['Classe']);
     const exig = docsExigidos(cfg, nivel, classeDocs, tipo);
     const id0 = crypto.randomBytes(6).toString('hex');
@@ -1066,6 +1134,7 @@ async function matricularCore(escolaId, b) {
       }
     }
     cachePainel.delete(escolaId);
+    avisarPoucasVagas(escolaId, turma['Curso'] ? { nivel, curso: turma['Curso'], ano: Number(turma['Ano Curso'] || 1) } : { nivel, classe: classeNorm(nivel, turma['Classe']) }, anoLectivo, b.origem === 'online' ? 'online' : 'matricula').catch(() => {});
     return { id, numero, sms, turma: { id: turma._id, nome: turma['Nome'] }, turma_criada: criada, docs_completos: ed.completos, falta: ed.falta };
   });
 }
@@ -1090,7 +1159,8 @@ app.post('/matriculas-config-guardar', exigeSoDireccao, rota(async (req, res) =>
     if (!/^(ESC|PRI|SEC|TEC|SUP|TRANSF)(:[^:]{1,12})?$/.test(k) || !Array.isArray(l)) continue;
     docs[k] = l.slice(0, 15).map(d => ({ nome: txt(d && d.nome, 120), obrigatorio: !(d && d.obrigatorio === false) })).filter(d => d.nome);
   }
-  await mudar('escola', req.escola, { 'Ano Matricula': ano, 'Matriculas Abertas': !!b.abertas, 'Turma Max': max, 'Turmas Auto': !!b.turmas_auto, 'Docs Matricula': JSON.stringify(Object.keys(docs).length ? docs : DOCS_MATRICULA) });
+  const av = b.aviso_vagas === undefined ? null : Math.max(0, Math.min(50, Math.round(num(b.aviso_vagas, 5))));
+  await mudar('escola', req.escola, Object.assign(av === null ? {} : { 'Aviso Vagas': av }, { 'Ano Matricula': ano, 'Matriculas Abertas': !!b.abertas, 'Turma Max': max, 'Turmas Auto': !!b.turmas_auto, 'Docs Matricula': JSON.stringify(Object.keys(docs).length ? docs : DOCS_MATRICULA) }));
   cachePainel.delete(req.escola);
   res.json({ ok: true });
 }));
@@ -1181,7 +1251,7 @@ app.post('/relatorio', exigeDireccao, rota(async (req, res) => {
   const cfg = configMatriculas(esc), ano = String(b.ano || cfg.ano);
   const T = Object.fromEntries(ts.map(t => [t._id, t])), C = Object.fromEntries(cs.map(c => [c._id, c])), EN = Object.fromEntries(encs.map(e => [e._id, e])), P = Object.fromEntries(profs.map(p => [p._id, p['Nome']]));
   const nvT = t => CODIGO_NIVEL[t && t['Nivel']] || (t && t['Nivel']) || '';
-  const grupo = t => !t ? '—' : t['Curso'] ? ((C[t['Curso']] || {})['Nome'] || 'Curso') + ' · ' + (t['Ano Curso'] || '') + 'º ano' : classeNorm(nvT(t), t['Classe']) ? (nvT(t) === 'ESC' ? 'Sala ' + classeNorm(nvT(t), t['Classe']) : classeNorm(nvT(t), t['Classe']) + ' Classe') : (t['Classe'] || '—');
+  const grupo = t => !t ? '—' : t['Curso'] ? ((C[t['Curso']] || {})['Nome'] || 'Curso') + ' · ' + periodoCurso(C[t['Curso']], t['Ano Curso'] || 1) : classeNorm(nvT(t), t['Classe']) ? (nvT(t) === 'ESC' ? 'Sala ' + classeNorm(nvT(t), t['Classe']) : classeNorm(nvT(t), t['Classe']) + ' Classe') : (t['Classe'] || '—');
   const ordemGrupo = t => { const nv = nvT(t), i = ['ESC', 'PRI', 'SEC', 'TEC', 'SUP', 'CON'].indexOf(nv), cl = CLASSES[nv] ? CLASSES[nv].indexOf(classeNorm(nv, t['Classe'])) : (Number(t['Ano Curso']) || 0); return i * 100 + (cl < 0 ? 99 : cl); };
   // filtros comuns
   const passa = e => {
@@ -1239,7 +1309,7 @@ app.post('/relatorio', exigeDireccao, rota(async (req, res) => {
     const l = ins.filter(i => !b.estado || i['Estado'] === b.estado).sort((a, c) => String(c['Created Date'] || '').localeCompare(String(a['Created Date'] || '')));
     out.titulo = 'Inscrições online';
     out.colunas = ['Data', 'Candidato', 'Classe / curso', 'Link', 'Encarregado', 'Telemóvel', 'Valor', 'Estado', 'Nº atribuído'];
-    out.linhas = l.map(i => [dmy(i['Created Date']), i['Nome'] || '', i['Curso'] ? ((C[i['Curso']] || {})['Nome'] || '') + ' ' + (i['Ano Curso'] || '') + 'º ano' : (i['Classe'] || ''), LN[i['Link']] || '', i['Encarregado Nome'] || '', i['Encarregado Telefone'] || i['Telefone'] || '', Number(i['Valor'] || 0), EST_I[i['Estado']] || i['Estado'] || '', i['Numero'] || '']);
+    out.linhas = l.map(i => [dmy(i['Created Date']), i['Nome'] || '', i['Curso'] ? ((C[i['Curso']] || {})['Nome'] || '') + ' · ' + periodoCurso(C[i['Curso']], i['Ano Curso'] || 1) : (i['Classe'] || ''), LN[i['Link']] || '', i['Encarregado Nome'] || '', i['Encarregado Telefone'] || i['Telefone'] || '', Number(i['Valor'] || 0), EST_I[i['Estado']] || i['Estado'] || '', i['Numero'] || '']);
     out.resumo = Object.entries(EST_I).map(([k, n]) => [n, ins.filter(i => i['Estado'] === k).length]);
   } else if (tipo === 'documentos') {
     const l = activos.filter(e => e['Docs Completos'] !== true).sort((a, c) => String(a['Nome']).localeCompare(String(c['Nome']), 'pt'));
@@ -1475,8 +1545,12 @@ function calcPropina(p, regras) {
   const venc = p['Vencimento'] ? new Date(p['Vencimento']) : null;
   let meses = 0;
   if (venc && Date.now() > venc.getTime() + 864e5 - 1) meses = Math.max(1, Math.ceil((Date.now() - venc.getTime()) / (30 * 864e5)));
-  const pct = (p['Tipo'] || 'propina') === 'propina' && meses ? Math.min(Number(regras.multa_max || 25), Number(regras.multa || 0) * meses) : 0;
-  const multa = Math.round(valor * pct / 100);
+  // v6.6: a multa é uma percentagem da mensalidade OU um valor fixo em meticais; por cada mês de atraso OU uma só vez
+  //   Escola → Multa Tipo (percent | fixo) · Multa Percent · Multa Max (tecto em %) · Multa Valor (MT) · Multa Valor Max (tecto em MT, 0 = sem tecto) · Multa Modo (mes | unica)
+  const temMulta = (p['Tipo'] || 'propina') === 'propina' && meses > 0, vezes = regras.multa_modo === 'unica' ? 1 : meses;
+  let multa = 0;
+  if (temMulta && regras.multa_tipo === 'fixo') { multa = Math.max(0, Number(regras.multa_valor || 0)) * vezes; const tecto = Number(regras.multa_valor_max || 0); if (tecto > 0) multa = Math.min(multa, tecto); multa = Math.round(multa); }
+  else if (temMulta) { const tp = Number(regras.multa_max == null || regras.multa_max === '' ? 25 : regras.multa_max); multa = Math.round(valor * Math.min(tp > 0 ? tp : 1e9, Number(regras.multa || 0) * vezes) / 100); }
   return { valor, multa, total: valor + multa, estado: meses ? 'atrasada' : 'aberta', meses_atraso: meses };
 }
 const MESES_NOME = ['', 'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
@@ -1504,6 +1578,18 @@ async function criarEmLote(tipo, lista) {
 }
 
 // ---------- propinas: gerar, listar ----------
+app.post('/multas-regras-guardar', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, tipo = b.tipo === 'fixo' ? 'fixo' : 'percent', modo = b.modo === 'unica' ? 'unica' : 'mes';
+  const dia = Math.round(num(b.dia_limite, 10)), pct = num(b.percent, 0), max = num(b.percent_max, 0), valor = Math.round(num(b.valor, 0)), vmax = Math.round(num(b.valor_max, 0));
+  if (dia < 1 || dia > 28) return erro(res, 400, 'O dia limite de pagamento vai de 1 a 28.');
+  if (pct < 0 || pct > 100 || max < 0 || max > 300) return erro(res, 400, 'A percentagem da multa vai de 0 a 100 e o tecto de 0 a 300.');
+  if (valor < 0 || valor > 100000 || vmax < 0 || vmax > 1000000) return erro(res, 400, 'O valor da multa parece demasiado alto. Verifique.');
+  if (tipo === 'percent' && max && max < pct) return erro(res, 400, 'O tecto da multa não pode ser menor do que a percentagem.');
+  if (tipo === 'fixo' && vmax && vmax < valor) return erro(res, 400, 'O tecto da multa não pode ser menor do que o valor.');
+  await mudar('escola', req.escola, { 'Dia Limite': dia, 'Multa Tipo': tipo, 'Multa Modo': modo, 'Multa Percent': Math.round(pct * 10) / 10, 'Multa Max': Math.round(max * 10) / 10, 'Multa Valor': valor, 'Multa Valor Max': vmax });
+  cachePainel.delete(req.escola);
+  res.json({ ok: true, regras: (await resumoEscola(req.escola)).regras });
+}));
 app.post('/propinas-gerar', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {};
   const de = Math.max(1, Math.min(12, num(b.de, 2))), ate = Math.max(de, Math.min(12, num(b.ate, 11)));
@@ -1524,9 +1610,10 @@ app.post('/propinas-gerar', exigeDireccao, rota(async (req, res) => {
     if (!valor) { semValor += daTurma.length ? 1 : 0; continue; }
     for (const e of daTurma) for (let m = de; m <= ate; m++) {
       if (ja.has(e._id + '|' + ano + '|' + m)) continue;
+      const extra = Math.max(0, Number(e['Acrescimo Mensal'] || 0));   // v6.6: estudante a repetir → acréscimo na mensalidade
       const linha = { 'Escola': req.escola, 'Estudante': e._id, 'Turma': t._id, 'Ano Lectivo': String(ano), 'Tipo': 'propina', 'Mes': m,
-        'Descricao': 'Propina de ' + MESES_NOME[m] + ' ' + ano + ' · ' + t['Nome'], 'Valor': valor, 'Vencimento': new Date(Date.UTC(ano, m - 1, dia, 21, 59)).toISOString(),
-        'Multa': 0, 'Total': valor, 'Estado': 'aberta' };
+        'Descricao': 'Propina de ' + MESES_NOME[m] + ' ' + ano + ' · ' + t['Nome'] + (extra ? ' (com acréscimo de repetição de ' + extra + ' MT)' : ''), 'Valor': valor + extra, 'Vencimento': new Date(Date.UTC(ano, m - 1, dia, 21, 59)).toISOString(),
+        'Multa': 0, 'Total': valor + extra, 'Estado': 'aberta' };
       if (e['Encarregado']) linha['Encarregado'] = e['Encarregado'];
       novas.push(linha);
     }
@@ -2509,6 +2596,15 @@ function PAUTA_COMP(disc) {
 const avaliacaoCurso = c => (c && String(c['Avaliacao'] || '').toLowerCase() === 'classica') ? 'classica' : 'competencias';
 // v6.3: modelo da instituição técnica — «modulos» (competências, QNQP/ANEP, por defeito) ou «disciplinas» (notas 0–20, planos antigos).
 // É só o valor por defeito dos cursos NOVOS; cada curso guarda a sua própria «Avaliacao». Campo novo e opcional: Escola → Modelo Tecnico.
+// v6.6: curso anual (períodos = anos) ou semestral (períodos = semestres). O campo «Ano Curso» guarda o número do período.
+// v6.6.1: curso de curta duração («curto»): tem um só período e a duração escreve-se em dias, semanas ou meses (Duracao Curta + Duracao Unidade).
+const regimeCurso = c => { const r = c && String(c['Regime'] || '').toLowerCase(); return r === 'semestral' ? 'semestral' : r === 'curto' ? 'curto' : 'anual'; };
+const UNID_CURTA = { dias: ['dia', 'dias'], semanas: ['semana', 'semanas'], meses: ['mês', 'meses'] };
+const duracaoCurta = c => { const n = Math.round(Number(c && c['Duracao Curta']) || 0), u = UNID_CURTA[c && c['Duracao Unidade']] ? c['Duracao Unidade'] : 'dias'; return n > 0 ? { n, unidade: u, texto: n + ' ' + UNID_CURTA[u][n === 1 ? 0 : 1] } : null; };
+const periodoCurso = (c, n) => regimeCurso(c) === 'curto' ? 'curso completo' : n + 'º ' + (regimeCurso(c) === 'semestral' ? 'semestre' : 'ano');
+const palavraPeriodo = c => regimeCurso(c) === 'semestral' ? 'semestre' : regimeCurso(c) === 'curto' ? 'período' : 'ano';
+// taxa de inscrição própria do curso: null = usa a do link; 0 = gratuito; > 0 = pago
+const taxaInscricaoCurso = c => (c && c['Taxa Inscricao'] !== undefined && c['Taxa Inscricao'] !== null && c['Taxa Inscricao'] !== '') ? Math.max(0, Number(c['Taxa Inscricao']) || 0) : null;
 const modeloTecnico = e => (e && String(e['Modelo Tecnico'] || '').toLowerCase() === 'disciplinas') ? 'disciplinas' : 'modulos';
 const ESTADOS_CLASSICA = { sem: 'Sem avaliação', curso: 'Em curso', recuperacao: 'Em recuperação', anc: 'Reprovado', competente: 'Aprovado' };
 async function ehCOMP(t) {
@@ -2610,7 +2706,7 @@ async function percursoTecnico(escola, est, cache) {
   const comNota = feitos.filter(m => typeof m.nota === 'number');
   const media = comNota.length ? r1(comNota.reduce((a, m) => a + m.nota * (m.creditos || 1), 0) / comNota.reduce((a, m) => a + (m.creditos || 1), 0)) : null;
   const faltam = modulos.filter(m => m.estado !== 'competente');
-  return { curso: { id: curso._id, nome: curso['Nome'] || '', grau: curso['Grau'] || '', duracao: Number(curso['Duracao'] || 0) || 1, avaliacao: avaliacaoCurso(curso) },
+  return { curso: { id: curso._id, nome: curso['Nome'] || '', grau: curso['Grau'] || '', duracao: Number(curso['Duracao'] || 0) || 1, avaliacao: avaliacaoCurso(curso), regime: regimeCurso(curso), duracao_curta: duracaoCurta(curso), taxa_repeticao: Number(curso['Taxa Repeticao'] || 0) },
     ano: Number(est['Ano Curso'] || 0) || null, modulos, estagio, estagio_nome: ESTADOS_ESTAGIO[estagio.estado],
     resumo: { modulos: modulos.length, competentes: feitos.length, creditos: cred, creditos_total: credTot, horas: feitos.reduce((a, m) => a + m.horas, 0), media,
       apto: modulos.length > 0 && !faltam.length && estagioOk, faltam: faltam.length, estagio_ok: estagioOk,
@@ -2621,8 +2717,45 @@ app.post('/tecnico-percurso', exigeDireccao, rota(async (req, res) => {
   const pc = await percursoTecnico(req.escola, e);
   if (!pc) return erro(res, 400, 'Este estudante não está num curso do ensino técnico-profissional.');
   const esc = await obter('escola', req.escola).catch(() => ({}));
-  res.json({ ok: true, estudante: { id: e._id, nome: e['Nome'] || '', numero: e['Numero'] || '', nascimento: e['Data Nascimento'] || '' },
+  const cobr = (await procurarTodos('propina', daEscola(req.escola).concat([{ key: 'Estudante', constraint_type: 'equals', value: e._id }])).catch(() => [])).filter(p => p['Tipo'] === 'repeticao');
+  pc.modulos.forEach(m => { const p = cobr.filter(x => x['Item'] === m.id).pop(); m.repeticao = p ? (p['Estado'] || 'aberta') : ''; });
+  res.json({ ok: true, estudante: { id: e._id, nome: e['Nome'] || '', numero: e['Numero'] || '', nascimento: e['Data Nascimento'] || '', acrescimo: Number(e['Acrescimo Mensal'] || 0), repetente: e['Repetente'] === true },
     escola: { nome: esc['Nome'] || '', logotipo: esc['Logotipo'] || '', morada: esc['Morada'] || esc['Endereco'] || '', director: esc['Director'] || '' }, percurso: pc, evidencias: EVIDENCIAS });
+}));
+// v6.6: quem não ficou Competente (ou reprovou) num módulo ou disciplina pode pagar para o repetir.
+//   Cria uma cobrança avulsa por cada módulo (Propina com Tipo «repeticao» e Item = id do módulo) e, se a escola quiser, um acréscimo fixo nas mensalidades seguintes do estudante.
+//   Campos novos e opcionais: Curso → Taxa Repeticao (number) · Estudante → Acrescimo Mensal (number), Repetente (yes/no) · Propina → Item (text)
+app.post('/repeticao-cobrar', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {};
+  const e = await daMinhaEscola('estudante', String(b.estudante || ''), req.escola);
+  const pc = await percursoTecnico(req.escola, e);
+  if (!pc) return erro(res, 400, 'Este estudante não está num curso do ensino técnico-profissional.');
+  const ids = Array.isArray(b.modulos) ? [...new Set(b.modulos.map(String))] : [];
+  const mods = pc.modulos.filter(m => ids.includes(m.id));
+  if (mods.some(m => m.estado === 'competente')) return erro(res, 400, 'Um dos escolhidos já está concluído: não há nada a repetir.');
+  const valor = Math.max(0, Math.round(num(b.valor, pc.curso.taxa_repeticao || 0)));
+  if (mods.length && valor < 1) return erro(res, 400, 'Escreva o valor a cobrar por cada repetição (ou defina a taxa de repetição no curso).');
+  if (valor > 500000) return erro(res, 400, 'O valor parece demasiado alto. Verifique.');
+  const temAcr = b.acrescimo !== undefined && b.acrescimo !== null && b.acrescimo !== '';
+  const acr = temAcr ? Math.max(0, Math.round(num(b.acrescimo, 0))) : null;
+  if (acr !== null && acr > 500000) return erro(res, 400, 'O acréscimo parece demasiado alto. Verifique.');
+  if (!mods.length && acr === null) return erro(res, 400, 'Escolha pelo menos um módulo para cobrar a repetição, ou indique o acréscimo na mensalidade.');
+  const escola = await resumoEscola(req.escola), ano = String((escola && escola.ano) || new Date().getFullYear());
+  const abertas = (await procurarTodos('propina', daEscola(req.escola).concat([{ key: 'Estudante', constraint_type: 'equals', value: e._id }]))).filter(p => p['Tipo'] === 'repeticao' && (p['Estado'] || 'aberta') === 'aberta');
+  const venc = new Date(Date.now() + 15 * 864e5); venc.setUTCHours(21, 59, 0, 0);
+  let criadas = 0, repetidas = 0;
+  const termo = pc.curso.avaliacao === 'classica' ? 'disciplina' : 'módulo';
+  for (const m of mods) {
+    if (abertas.some(p => p['Item'] === m.id)) { repetidas++; continue; }
+    const linha = { 'Escola': req.escola, 'Estudante': e._id, 'Turma': e['Turma'] || '', 'Ano Lectivo': ano, 'Tipo': 'repeticao', 'Mes': 0, 'Item': m.id,
+      'Descricao': ('Repetição de ' + termo + ' · ' + m.nome).slice(0, 140), 'Valor': valor, 'Vencimento': venc.toISOString(), 'Multa': 0, 'Total': valor, 'Estado': 'aberta' };
+    if (e['Encarregado']) linha['Encarregado'] = e['Encarregado'];
+    await criar('propina', linha); criadas++;
+  }
+  if (acr !== null) await mudar('estudante', e._id, { 'Acrescimo Mensal': acr, 'Repetente': acr > 0 || mods.length > 0 || e['Repetente'] === true });
+  else if (criadas) await mudar('estudante', e._id, { 'Repetente': true });
+  cachePainel.delete(req.escola);
+  res.json({ ok: true, criadas, repetidas, valor, acrescimo: acr === null ? Number(e['Acrescimo Mensal'] || 0) : acr });
 }));
 app.post('/tecnico-estagio-guardar', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {};
@@ -5096,7 +5229,7 @@ app.post('/pub/link', rota(async (req, res) => {
   const n = await contarInscritos(esc._id, l), sit0 = situacaoLink(l, n.validas), cfgM = configMatriculas(esc);
   const sit = sit0.aberto && !cfgM.abertas ? { aberto: false, motivo: 'As matrículas desta escola estão fechadas de momento.' }
     : sit0.aberto && Number(l['Preco'] || 0) > 0 && !pagamentosOnline(esc) ? { aberto: false, motivo: 'Esta escola ainda não recebe pagamentos online. Faça a inscrição na secretaria da escola.' } : sit0;
-  const nvL = CODIGO_NIVEL[l['Nivel']] || '', cursosL = (nvL === 'TEC' || nvL === 'SUP') ? (await procurarTodos('curso', daEscola(esc._id)).catch(() => [])).filter(c => c['Activo'] !== false).map(c => ({ id: c._id, nome: c['Nome'], grau: c['Grau'] || '', duracao: Number(c['Duracao'] || 1) })) : [];
+  const nvL = CODIGO_NIVEL[l['Nivel']] || '', cursosL = (nvL === 'TEC' || nvL === 'SUP') ? (await procurarTodos('curso', daEscola(esc._id)).catch(() => [])).filter(c => c['Activo'] !== false).filter(c => (CODIGO_NIVEL[c['Nivel']] || c['Nivel']) === nvL).map(c => ({ id: c._id, nome: c['Nome'], grau: c['Grau'] || '', duracao: Number(c['Duracao'] || 1), regime: regimeCurso(c), duracao_curta: duracaoCurta(c), taxa: taxaInscricaoCurso(c) })) : [];
   res.json({ ok: true, ano_lectivo: cfgM.ano, classes: CLASSES[nvL] || [], cursos: cursosL, docs: cfgM.docs, escola: { nome: esc['Nome'] || '', logotipo: esc['Logotipo'] || '', telefone: esc['Telefone'] || '', email: esc['Email'] || '', morada: esc['Morada'] || '' },
     link: linkOut(l), aberto: sit.aberto, motivo: sit.motivo || '', restantes: sit.restantes == null ? null : sit.restantes });
 }));
@@ -5131,14 +5264,15 @@ app.post('/pub/inscrever', rota(async (req, res) => {
   // v5.27: classe (ou curso e ano) pretendida, sexo, tipo de matrícula e documentos
   const nvL = CODIGO_NIVEL[l['Nivel']] || '', cfgM = configMatriculas(esc);
   if (!cfgM.abertas) return erro(res, 400, 'As matrículas desta escola estão fechadas de momento.');
-  let classeI = '', cursoI = '', anoI = 0;
+  let classeI = '', cursoI = '', anoI = 0, precoCurso = null;
   if (CLASSES[nvL]) { classeI = l['Classe'] || classeNorm(nvL, b.classe); if (!CLASSES[nvL].includes(classeI)) return erro(res, 400, nvL === 'ESC' ? 'Escolha a sala (idade).' : 'Escolha a classe que o aluno vai frequentar.'); }
   if (nvL === 'TEC' || nvL === 'SUP') {
     cursoI = l['Curso'] || String(b.curso || '');
     const c = cursoI ? await obter('curso', cursoI).catch(() => null) : null;
     if (!c || c['Escola'] !== esc._id || c['Activo'] === false) return erro(res, 400, 'Escolha o curso.');
     anoI = Number(l['Ano Curso']) || Math.round(num(b.ano_curso, 1)) || 1;
-    if (anoI < 1 || anoI > Number(c['Duracao'] || 1)) return erro(res, 400, 'Escolha o ano do curso.');
+    if (anoI < 1 || anoI > Number(c['Duracao'] || 1)) return erro(res, 400, 'Escolha o ' + palavraPeriodo(c) + ' do curso.');
+    if (!l['Curso'] && taxaInscricaoCurso(c) !== null) precoCurso = taxaInscricaoCurso(c);   // v6.6: o candidato escolheu o curso e o curso tem taxa própria (0 = gratuito)
   }
   const tipoI = TIPOS_MAT[b.tipo] ? b.tipo : 'nova';
   if (tipoI === 'transferencia' && txt(b.escola_anterior, 120).length < 3) return erro(res, 400, 'Escreva o nome da escola de onde vem transferido.');
@@ -5152,7 +5286,7 @@ app.post('/pub/inscrever', rota(async (req, res) => {
     if (c.obrigatorio && !v) return erro(res, 400, 'Responda a "' + c.rotulo + '".');
     if (v) respostas[c.rotulo] = v;
   }
-  const preco = Number(l['Preco'] || 0);
+  const preco = precoCurso !== null ? precoCurso : Number(l['Preco'] || 0);
   const metodo = String(b.metodo || '').toLowerCase(), numero = tel9(b.numero);
   if (preco && !pagamentosOnline(esc)) return erro(res, 403, 'Esta escola ainda não recebe pagamentos online. Faça a inscrição na secretaria da escola.');
   if (preco && preco < MOZ_MIN) return erro(res, 400, 'Esta inscrição ainda não pode ser paga online: o valor mínimo é ' + MOZ_MIN + ' MT. Contacte a escola.');
@@ -5175,6 +5309,7 @@ app.post('/pub/inscrever', rota(async (req, res) => {
   if (docsEnv.length) campos['Documentos'] = JSON.stringify(await juntarDocs(esc._id, 'insc-' + chave.slice(0, 10), {}, docsEnv.filter(d => d.ficheiro).map(d => Object.assign(d, { entregue: true })), 'Inscrição online'));
   if (!preco) campos['Pago Em'] = new Date().toISOString();
   const id = await criar('inscricaoonline', campos);
+  if (nvL) avisarPoucasVagas(esc._id, cursoI ? { nivel: nvL, curso: cursoI, ano: anoI || 1 } : { nivel: nvL, classe: classeI }, cfgM.ano, 'online').catch(() => {});
   if (!preco) { const i = await obter('inscricaoonline', id); await confirmarInscricaoSMS(i, l, esc); return res.json({ ok: true, id, chave, estado: 'paga' }); }
   const produto = ('Inscricao ' + (l['Titulo'] || '') + ' · ' + nome).slice(0, 120);
   try {
