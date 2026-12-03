@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.8.0';
+const VERSAO = 'gescolar-proxy 6.10.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -2874,6 +2874,113 @@ app.post('/repeticao-cobrar', exigeSoDireccao, rota(async (req, res) => {
   else if (criadas) await mudar('estudante', e._id, { 'Repetente': true });
   cachePainel.delete(req.escola);
   res.json({ ok: true, criadas, repetidas, valor, acrescimo: acr === null ? Number(e['Acrescimo Mensal'] || 0) : acr });
+}));
+// ---------- v6.10 · cobrança avulsa a um estudante (um valor com referência, fora das mensalidades) ----------
+// Fica como Propina com Tipo 'extra' (Mes 0): aparece no portal do encarregado/estudante e no balcão como qualquer outro valor. Não leva multa.
+app.post('/cobranca-extra', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {};
+  const e = await daMinhaEscola('estudante', String(b.estudante || ''), req.escola);
+  const desc = txt(b.descricao, 120);
+  if (desc.length < 3) return erro(res, 400, 'Escreva a que se refere este valor (ex.: Repetição do módulo de Electricidade).');
+  const valor = Math.round(num(b.valor, 0));
+  if (valor < 1) return erro(res, 400, 'Escreva o valor a cobrar.');
+  if (valor > 500000) return erro(res, 400, 'O valor parece demasiado alto. Verifique.');
+  let venc;
+  if (b.vencimento) { if (!dataOk(b.vencimento)) return erro(res, 400, 'A data limite não é válida.'); if (b.vencimento < hojeMZ().data) return erro(res, 400, 'A data limite já passou.'); venc = new Date(b.vencimento + 'T21:59:00Z'); }
+  else { venc = new Date(Date.now() + 15 * 864e5); venc.setUTCHours(21, 59, 0, 0); }
+  const escola = await resumoEscola(req.escola), ano = String((escola && escola.ano) || new Date().getFullYear());
+  const linha = { 'Escola': req.escola, 'Estudante': e._id, 'Turma': e['Turma'] || '', 'Ano Lectivo': ano, 'Tipo': 'extra', 'Mes': 0, 'Descricao': desc, 'Nota': txt(b.nota, 300),
+    'Valor': valor, 'Vencimento': venc.toISOString(), 'Multa': 0, 'Total': valor, 'Estado': 'aberta', 'Criada Por': req.sessao.u };
+  if (e['Encarregado']) linha['Encarregado'] = e['Encarregado'];
+  const id = await criar('propina', linha);
+  cachePainel.delete(req.escola);
+  res.json({ ok: true, id, valor, descricao: desc, vencimento: venc.toISOString() });
+}));
+app.post('/cobranca-extra-anular', exigeDireccao, rota(async (req, res) => {
+  const p = await daMinhaEscola('propina', String((req.body || {}).id || ''), req.escola);
+  if (!['extra', 'repeticao'].includes(p['Tipo'])) return erro(res, 400, 'Só se anulam aqui os valores acrescentados à mão. As mensalidades não.');
+  if (p['Estado'] === 'paga') return erro(res, 400, 'Este valor já foi pago: não pode ser anulado.');
+  await mudar('propina', p._id, { 'Estado': 'anulada', 'Anulada Por': req.sessao.u });
+  cachePainel.delete(req.escola);
+  res.json({ ok: true });
+}));
+
+// ---------- v6.10 · outras entradas de dinheiro (uniformes, declarações, aluguer de sala, donativos…) ----------
+const CAT_ENTRADA = ['Uniforme', 'Material escolar', 'Taxa de exame', 'Declarações e certificados', 'Cartão de estudante', 'Transporte', 'Cantina e lanche', 'Aluguer de espaço', 'Donativo', 'Outro'];
+const MET_ENTRADA = { numerario: 'Numerário', mpesa: 'M-Pesa', emola: 'e-Mola', banco: 'Banco', outro: 'Outro' };
+const entradaOut = (x, U) => ({ id: x._id, data: x['Data'], descricao: x['Descricao'] || '', categoria: x['Categoria'] || 'Outro', valor: Number(x['Valor'] || 0), metodo: x['Metodo'] || 'numerario',
+  metodo_nome: MET_ENTRADA[x['Metodo']] || 'Numerário', pagador: x['Pagador'] || '', referencia: x['Referencia'] || '', por: (U && U[x['Registado Por']]) || '' });
+app.post('/entradas', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {}, hoje = hojeMZ().data;
+  const mes = /^\d{4}-\d{2}$/.test(String(b.mes || '')) ? String(b.mes) : hoje.slice(0, 7);
+  const [todas, us] = await Promise.all([procurarTodos('entrada', daEscola(req.escola), 20000).catch(() => []), procurarTodos('user', daEscola(req.escola)).catch(() => [])]);
+  const U = Object.fromEntries(us.map(u => [u._id, u['Nome Completo'] || '']));
+  const vivas = todas.filter(x => x['Estado'] !== 'anulada');
+  const doMes = vivas.filter(x => String(x['Data'] || '').slice(0, 7) === mes).sort((a, c) => String(c['Data']).localeCompare(String(a['Data'])) || String(c['Created Date'] || '').localeCompare(String(a['Created Date'] || '')));
+  const porCat = {}; doMes.forEach(x => { const k = x['Categoria'] || 'Outro'; porCat[k] = (porCat[k] || 0) + Number(x['Valor'] || 0); });
+  const soma = l => l.reduce((s, x) => s + Number(x['Valor'] || 0), 0);
+  res.json({ ok: true, mes, hoje, categorias: CAT_ENTRADA, metodos: MET_ENTRADA, entradas: doMes.map(x => entradaOut(x, U)),
+    totais: { mes: soma(doMes), quantas: doMes.length, hoje: soma(vivas.filter(x => x['Data'] === hoje)), ano: soma(vivas.filter(x => String(x['Data'] || '').slice(0, 4) === mes.slice(0, 4))) },
+    por_categoria: Object.keys(porCat).map(k => ({ categoria: k, valor: porCat[k] })).sort((a, c) => c.valor - a.valor) });
+}));
+app.post('/entrada-guardar', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {}, hoje = hojeMZ().data;
+  const desc = txt(b.descricao, 140);
+  if (desc.length < 3) return erro(res, 400, 'Escreva de que é esta entrada (ex.: Venda de 2 uniformes).');
+  const valor = Math.round(num(b.valor, 0));
+  if (valor < 1) return erro(res, 400, 'Escreva o valor que entrou.');
+  if (valor > 50000000) return erro(res, 400, 'O valor parece demasiado alto. Verifique.');
+  const data = b.data ? String(b.data) : hoje;
+  if (!dataOk(data)) return erro(res, 400, 'A data não é válida.');
+  if (data > hoje) return erro(res, 400, 'A data não pode ser no futuro.');
+  const campos = { 'Escola': req.escola, 'Data': data, 'Descricao': desc, 'Categoria': CAT_ENTRADA.includes(b.categoria) ? b.categoria : 'Outro', 'Valor': valor,
+    'Metodo': MET_ENTRADA[b.metodo] ? b.metodo : 'numerario', 'Pagador': txt(b.pagador, 100), 'Referencia': txt(b.referencia, 60), 'Estado': 'activa' };
+  let id = b.id ? String(b.id) : null;
+  if (id) { const x = await daMinhaEscola('entrada', id, req.escola); if (x['Estado'] === 'anulada') return erro(res, 400, 'Esta entrada foi anulada.'); await mudar('entrada', id, Object.assign(campos, { 'Alterado Por': req.sessao.u })); }
+  else id = await criar('entrada', Object.assign(campos, { 'Registado Por': req.sessao.u }));
+  res.json({ ok: true, id });
+}));
+app.post('/entrada-anular', exigeSoDireccao, rota(async (req, res) => {
+  const x = await daMinhaEscola('entrada', String((req.body || {}).id || ''), req.escola);
+  await mudar('entrada', x._id, { 'Estado': 'anulada', 'Anulada Por': req.sessao.u });
+  res.json({ ok: true });
+}));
+
+// ---------- v6.10 · assiduidade dos professores (a Direcção marca quem veio e quem faltou) ----------
+const EST_PROF = { presente: 'Presente', faltou: 'Faltou', justificada: 'Falta justificada', atraso: 'Chegou atrasado' };
+app.post('/professores-assiduidade', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {}, hoje = hojeMZ().data;
+  const data = b.data && dataOk(b.data) && b.data <= hoje ? String(b.data) : hoje, mes = data.slice(0, 7);
+  const [profs, reg] = await Promise.all([procurarTodos('professor', daEscola(req.escola)), procurarTodos('faltaprofessor', daEscola(req.escola), 20000).catch(() => [])]);
+  const doDia = {}, noMes = {};
+  reg.forEach(x => { if (x['Data'] === data) doDia[x['Professor']] = x;
+    if (String(x['Data'] || '').slice(0, 7) === mes) { const m = noMes[x['Professor']] = noMes[x['Professor']] || { faltou: 0, justificada: 0, atraso: 0, presente: 0 }; if (m[x['Estado']] != null) m[x['Estado']]++; } });
+  const lista = profs.filter(p => p['Activo'] !== false).map(p => { const x = doDia[p._id], m = noMes[p._id] || { faltou: 0, justificada: 0, atraso: 0, presente: 0 };
+    return { id: p._id, nome: p['Nome'], telefone: p['Telefone'] || '', estado: x ? x['Estado'] : '', nota: x ? (x['Nota'] || '') : '', mes: m }; }).sort((a, c) => a.nome.localeCompare(c.nome, 'pt'));
+  res.json({ ok: true, data, hoje, estados: EST_PROF, professores: lista,
+    totais: { presentes: lista.filter(p => p.estado === 'presente').length, faltaram: lista.filter(p => p.estado === 'faltou').length, justificadas: lista.filter(p => p.estado === 'justificada').length,
+      atrasos: lista.filter(p => p.estado === 'atraso').length, por_marcar: lista.filter(p => !p.estado).length } });
+}));
+app.post('/professor-assiduidade-guardar', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {}, hoje = hojeMZ().data, data = String(b.data || hoje);
+  if (!dataOk(data)) return erro(res, 400, 'A data não é válida.');
+  if (data > hoje) return erro(res, 400, 'Não se marca a assiduidade de dias que ainda não chegaram.');
+  const marcas = Array.isArray(b.marcas) ? b.marcas.slice(0, 500) : [{ professor: b.professor, estado: b.estado, nota: b.nota }];
+  const profs = await procurarTodos('professor', daEscola(req.escola)), meus = new Set(profs.filter(p => p['Activo'] !== false).map(p => p._id));
+  const reg = (await procurarTodos('faltaprofessor', daEscola(req.escola).concat([{ key: 'Data', constraint_type: 'equals', value: data }]), 5000).catch(() => []));
+  let gravadas = 0;
+  for (const m of marcas) {
+    const pid = String((m && m.professor) || ''), estado = String((m && m.estado) || '');
+    if (!meus.has(pid)) return erro(res, 400, 'Professor não encontrado nesta escola.');
+    if (estado && !EST_PROF[estado]) return erro(res, 400, 'Escolha: presente, faltou, falta justificada ou atraso.');
+    const ant = reg.filter(x => x['Professor'] === pid);
+    if (!estado) { for (const x of ant) await apagar('faltaprofessor', x._id).catch(() => {}); gravadas++; continue; }
+    const campos = { 'Escola': req.escola, 'Professor': pid, 'Data': data, 'Estado': estado, 'Nota': txt(m.nota, 200), 'Registado Por': req.sessao.u };
+    if (ant.length) { await mudar('faltaprofessor', ant[0]._id, campos); for (const x of ant.slice(1)) await apagar('faltaprofessor', x._id).catch(() => {}); }
+    else await criar('faltaprofessor', campos);
+    gravadas++;
+  }
+  res.json({ ok: true, gravadas });
 }));
 app.post('/tecnico-estagio-guardar', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {};
