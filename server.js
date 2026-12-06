@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.11.1';
+const VERSAO = 'gescolar-proxy 6.12.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -349,7 +349,7 @@ async function contaValida(s) {
   if (tipo === 'user') {
     if (d['Activo'] === false) return false;
     if ((s.p || null) !== (d['Papel'] || null)) return false;
-    if ((s.e || null) !== (d['Escola'] || null)) return false;
+    if ((s.e || null) !== (d['Escola'] || null) && !(s.e && escolasDaConta(d).includes(s.e))) return false;
     if (s.pl === 1 && d['Papel'] !== 'Plataforma' && !PLATAFORMA_EMAILS.includes(String(emailDoUser(d) || '').toLowerCase())) return false;
     return true;
   }
@@ -412,7 +412,7 @@ async function resumoEscola(id) {
     id: e._id, nome: e['Nome'], subdominio: e['Subdominio'], estado: e['Estado'], plano: e['Plano'],
     niveis: (e['Niveis'] || []).map(n => CODIGO_NIVEL[n] || n), ano: e['Ano Lectivo'], teste_ate: e['Teste Ate'] || null, valida_ate: e['Valida Ate'] || null,
     situacao: situacaoEscola(e), sms: creditosDe(e), pagamentos_online: pagamentosOnline(e), ano_matricula: e['Ano Matricula'] || e['Ano Lectivo'] || '', modelo_tecnico: modeloTecnico(e),
-    regras: { dia_limite: e['Dia Limite'], multa: e['Multa Percent'], multa_max: e['Multa Max'], multa_tipo: ['fixo', 'niveis', 'nenhuma'].includes(e['Multa Tipo']) ? e['Multa Tipo'] : 'percent', multa_niveis: niveisMulta(e['Multa Niveis']), dia_inicio: Math.min(28, Math.max(1, Number(e['Dia Inicio'] || 1))), multa_valor: Number(e['Multa Valor'] || 0), multa_valor_max: Number(e['Multa Valor Max'] || 0), multa_modo: e['Multa Modo'] === 'unica' ? 'unica' : 'mes', aprovacao: e['Nota Aprovacao'], dispensa: e['Nota Dispensa'], formula: e['Formula Media'], admissao: e['Nota Admissao'], peso_exame: e['Peso Exame'] }
+    regras: { aval_modelo: e['Avaliacao Modelo'] === 'somatorio' ? 'somatorio' : 'media', aval_lancamento: e['Avaliacao Lancamento'] === 'valores' ? 'valores' : 'pontos', dia_limite: e['Dia Limite'], multa: e['Multa Percent'], multa_max: e['Multa Max'], multa_tipo: ['fixo', 'niveis', 'nenhuma'].includes(e['Multa Tipo']) ? e['Multa Tipo'] : 'percent', multa_niveis: niveisMulta(e['Multa Niveis']), dia_inicio: Math.min(28, Math.max(1, Number(e['Dia Inicio'] || 1))), multa_valor: Number(e['Multa Valor'] || 0), multa_valor_max: Number(e['Multa Valor Max'] || 0), multa_modo: e['Multa Modo'] === 'unica' ? 'unica' : 'mes', aprovacao: e['Nota Aprovacao'], dispensa: e['Nota Dispensa'], formula: e['Formula Media'], admissao: e['Nota Admissao'], peso_exame: e['Peso Exame'] }
   };
 }
 // v6.11 · multas progressivas: até 5 níveis { dias de atraso → valor em MT }. Vale o nível mais alto já atingido (não somam).
@@ -421,19 +421,26 @@ function niveisMulta(v) {
   return (Array.isArray(l) ? l : []).map(x => ({ dias: Math.round(Number(x && x.dias)), valor: Math.round(Number(x && x.valor)) })).filter(x => x.dias >= 1 && x.dias <= 365 && x.valor >= 1).sort((a, c) => a.dias - c.dias).slice(0, 5);
 }
 const PLATAFORMA_EMAILS = (process.env.PLATAFORMA_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
-async function abrirSessao(userId, pl) {
+// v6.12 · uma conta da Direcção pode gerir mais de uma escola (plano Pro: 2; Rede: até 10). User → Escolas (lista de ids).
+//   A escola activa vai no token (e). Cada escola mantém os seus dados: tudo continua a ser filtrado por req.escola.
+const escolasDaConta = u => { const l = Array.isArray(u && u['Escolas']) ? u['Escolas'].map(String) : []; if (u && u['Escola'] && !l.includes(u['Escola'])) l.unshift(u['Escola']); return l; };
+const MAX_ESCOLAS = { Essencial: 1, Pro: 2, Rede: 10 };
+async function abrirSessao(userId, pl, escolaPedida) {
   const user = await obter('user', userId);
   if (!user) { const e = new Error('Conta não encontrada.'); e.publico = 404; throw e; }
   if (user['Activo'] === false) { const e = new Error('Esta conta está desactivada. Fale com a escola.'); e.publico = 403; throw e; }
   const papel = user['Papel'] || null;
-  const escola = await resumoEscola(user['Escola']);
+  const minhas = papel === 'Direccao' ? escolasDaConta(user) : (user['Escola'] ? [user['Escola']] : []);
+  const activa = escolaPedida && minhas.includes(String(escolaPedida)) ? String(escolaPedida) : user['Escola'];
+  const escola = await resumoEscola(activa);
   if (escola && escola.estado === 'suspensa' && papel !== 'Plataforma' && !pl) { const e = new Error('O acesso desta escola está suspenso. A Direcção deve regularizar a subscrição.'); e.publico = 402; throw e; }
   mudar('user', userId, { 'Ultimo Acesso': new Date().toISOString() }).catch(() => {});
   // v6.8: «equipa do Gescolar» é sempre recalculado a partir da conta (papel ou email na lista PLATAFORMA_EMAILS), nunca herdado de um token antigo
   pl = PLATAFORMA_EMAILS.includes(String(emailDoUser(user) || '').toLowerCase());
   const plataforma = pl || papel === 'Plataforma';
   const token = assinar(Object.assign({ u: userId, e: escola ? escola.id : null, p: papel }, plataforma ? { pl: 1 } : {}));
-  return { ok: true, token, nome: user['Nome Completo'] || '', papel, pagina: (papel !== 'Plataforma' && escola) ? (PAPEIS[papel] || 'registo') : (plataforma ? 'plataforma' : (PAPEIS[papel] || 'registo')), escola, plataforma, expira_dias: SESSAO_DIAS };
+  const escolas = minhas.length > 1 ? (await Promise.all(minhas.map(id => obter('escola', id).catch(() => null)))).filter(Boolean).map(x => ({ id: x._id, nome: x['Nome'] || '', subdominio: x['Subdominio'] || '', principal: !x['Escola Mae'] })) : [];
+  return { ok: true, token, nome: user['Nome Completo'] || '', papel, pagina: (papel !== 'Plataforma' && escola) ? (PAPEIS[papel] || 'registo') : (plataforma ? 'plataforma' : (PAPEIS[papel] || 'registo')), escola, escolas, plataforma, expira_dias: SESSAO_DIAS };
 }
 
 // ============================================================
@@ -594,7 +601,7 @@ app.post('/login', async (req, res) => {
 app.post('/sessao', async (req, res) => {
   const s = sessaoDo(req);
   if (!s) return erro(res, 401, 'A sessão terminou. Entre outra vez.');
-  try { res.json(s.t === 'portal' ? await abrirSessaoPortal(s) : await abrirSessao(s.u, s.pl === 1)); }
+  try { res.json(s.t === 'portal' ? await abrirSessaoPortal(s) : await abrirSessao(s.u, s.pl === 1, s.e)); }
   catch (e) { console.error('[sessao]', e.message); erro(res, e.publico || 500, e.publico ? e.message : 'Não foi possível confirmar a sessão.'); }
 });
 
@@ -2659,7 +2666,44 @@ const PERIODOS = t => ehSEM(t) ? 2 : 3;
 function regrasPauta(esc) {
   const r = (esc && esc.regras) || {};
   const pe = Number(r.peso_exame); 
-  return { aprovacao: Number(r.aprovacao || 10), dispensa: Number(r.dispensa || 14), admissao: Number(r.admissao || 10), peso_exame: pe > 0 && pe < 100 ? pe : 50 };
+  return { aprovacao: Number(r.aprovacao || 10), dispensa: Number(r.dispensa || 14), admissao: Number(r.admissao || 10), peso_exame: pe > 0 && pe < 100 ? pe : 50,
+    modelo: r.aval_modelo === 'somatorio' ? 'somatorio' : 'media', lancamento: r.aval_lancamento === 'valores' ? 'valores' : 'pontos' };
+}
+// ============================================================
+//  v6.12 · AVALIAÇÃO POR SOMATÓRIO (percentagem) — opção da escola, a média continua a ser o padrão
+//  Cada avaliação vale uma parte do total (peso, em pontos ou %; somam 100). Lançamento:
+//    'pontos'  → o professor escreve os pontos obtidos (0 até ao peso da avaliação)
+//    'valores' → o professor escreve a nota de 0 a 20 e o Gescolar converte (nota ÷ 20 × peso)
+//  Resultado = soma dos pontos (0–100 %). Por dentro guarda-se também em valores (% ÷ 5, 50 % = 10 valores),
+//  para que as regras do Regulamento (transição, exames, dispensa, 2ª época) continuem iguais.
+//  A grelha guarda o seu próprio modelo (grelha.soma = { lancamento }) e o peso de cada coluna: mudar a opção
+//  da escola não mexe nas pautas já lançadas.
+// ============================================================
+function somaGrelha(g, colunas, n) {
+  const lanc = (g.soma && g.soma.lancamento) === 'valores' ? 'valores' : 'pontos';
+  let obtido = 0, avaliado = 0, total = 0;
+  for (const c of colunas) { const peso = Number(c.peso) || 0; total += peso; const v = n[c.id]; if (typeof v !== 'number' || peso <= 0) continue; obtido += lanc === 'valores' ? v / 20 * peso : Math.min(v, peso); avaliado += peso; }
+  const pct = avaliado ? r1(obtido / avaliado * 100) : null;
+  return { pct, pontos: r1(obtido), avaliado, total, mt: pct === null ? null : r1(pct / 5), completa: total > 0 && avaliado >= total };
+}
+function validarSoma(g, colunas, notasBrutas, estIds) {
+  const lanc = (g.soma && g.soma.lancamento) === 'valores' ? 'valores' : 'pontos';
+  let total = 0;
+  for (const c of colunas) { const p = Math.round(Number(c.peso)); if (!(p >= 1 && p <= 100)) return 'Diga quanto vale cada avaliação (de 1 a 100). Falta em «' + c.nome + '».'; c.peso = p; total += p; }
+  if (total > 100) return 'As avaliações somam ' + total + '. O total tem de ser 100: reduza o valor de alguma.';
+  const ids = new Map(colunas.map(c => [c.id, c])), notas = {};
+  for (const [est, linha] of Object.entries(notasBrutas || {})) {
+    if (!estIds.has(est) || !linha || typeof linha !== 'object') continue;
+    const l = {};
+    for (const [cid, v] of Object.entries(linha)) {
+      const c = ids.get(cid); if (!c || v === null || v === '' || v === undefined) continue;
+      const n = Number(String(v).replace(',', '.')), max = lanc === 'valores' ? 20 : c.peso;
+      if (!isFinite(n) || n < 0 || n > max) return lanc === 'valores' ? 'As notas vão de 0 a 20. Verifique a nota ' + v + '.' : '«' + c.nome + '» vale ' + c.peso + ' pontos: a nota ' + v + ' passa desse valor.';
+      l[cid] = r1(n);
+    }
+    if (Object.keys(l).length) notas[est] = l;
+  }
+  return { notas, soma: { lancamento: lanc } };
 }
 const PAUTA_SEM = () => ({ modo: 'semestral', colunas: [{ id: 't1', tipo: 'F', nome: 'Teste 1' }, { id: 't2', tipo: 'F', nome: 'Teste 2' }, { id: 'tr1', tipo: 'F', nome: 'Trabalho' },
   { id: 'ex', tipo: 'EX', nome: 'Exame' }, { id: 'rc', tipo: 'RC', nome: 'Recorrência' }], notas: {} });
@@ -2667,9 +2711,10 @@ function mediasSem(g, estId, R) {
   R = R || regrasPauta(null);
   const n = ((g && g.notas) || {})[estId] || {};
   const fs = (g.colunas || []).filter(c => c.tipo === 'F').map(c => n[c.id]).filter(v => typeof v === 'number');
-  const freq = fs.length ? r1(fs.reduce((a, b) => a + b, 0) / fs.length) : null;
+  const sm = g && g.soma ? somaGrelha(g, (g.colunas || []).filter(c => c.tipo === 'F'), n) : null;
+  const freq = sm ? sm.mt : fs.length ? r1(fs.reduce((a, b) => a + b, 0) / fs.length) : null;
   const ex = typeof n.ex === 'number' ? n.ex : null, rc = typeof n.rc === 'number' ? n.rc : null;
-  const out = { freq, exame: ex, recorrencia: rc, final: null, estado: 'sem', completa: false };
+  const out = { freq, exame: ex, recorrencia: rc, final: null, estado: 'sem', completa: false, pct: sm ? sm.pct : undefined };
   if (freq === null) return Object.assign(out, { mt: null });
   if (Math.round(freq) >= R.dispensa) Object.assign(out, { estado: 'dispensado', final: freq, completa: true });
   else if (Math.round(freq) < R.admissao) Object.assign(out, { estado: 'excluido', final: freq, completa: true });
@@ -2693,10 +2738,17 @@ function validarSemestral(g, estIds) {
     const id = String((c && c.id) || '').toLowerCase();
     if (c && (c.tipo === 'EX' || c.tipo === 'RC')) continue;
     if (!/^[a-z0-9]{1,10}$/.test(id) || vistos.has(id)) continue;
-    vistos.add(id); colunas.push({ id, tipo: 'F', nome: txt(c.nome, 16) || 'Avaliação' });
+    vistos.add(id); colunas.push(Object.assign({ id, tipo: 'F', nome: txt(c.nome, 16) || 'Avaliação' }, g.soma ? { peso: c.peso } : {}));
   }
   if (!colunas.length) return 'A pauta precisa de pelo menos um teste ou trabalho.';
   if (colunas.length > 8) return 'No máximo 8 avaliações de frequência por semestre.';
+  let somaS = null;
+  if (g.soma) {   // v6.12: a frequência é o somatório dos testes e trabalhos; o exame e a recorrência continuam de 0 a 20
+    const F = colunas.slice(), brutasF = {}, brutasE = {};
+    for (const [est, linha] of Object.entries(g.notas || {})) { if (!linha || typeof linha !== 'object') continue; brutasF[est] = {}; brutasE[est] = {}; for (const [k, v] of Object.entries(linha)) (k === 'ex' || k === 'rc' ? brutasE : brutasF)[est][k] = v; }
+    const r = validarSoma(g, F, brutasF, estIds); if (typeof r === 'string') return r;
+    somaS = r; g = Object.assign({}, g, { notas: brutasE });
+  }
   colunas.push({ id: 'ex', tipo: 'EX', nome: 'Exame' }, { id: 'rc', tipo: 'RC', nome: 'Recorrência' });
   const ids = new Set(colunas.map(c => c.id)), notas = {};
   for (const [est, linha] of Object.entries(g.notas || {})) {
@@ -2710,6 +2762,7 @@ function validarSemestral(g, estIds) {
     }
     if (Object.keys(l).length) notas[est] = l;
   }
+  if (somaS) { for (const [est, l] of Object.entries(somaS.notas)) notas[est] = Object.assign({}, l, notas[est] || {}); return Object.assign({ modo: 'semestral', colunas, notas, soma: somaS.soma }, lerObs(g.obs, estIds)); }
   return Object.assign({ modo: 'semestral', colunas, notas }, lerObs(g.obs, estIds));
 }
 function mediasPauta(g, estId, R) {
@@ -2717,6 +2770,7 @@ function mediasPauta(g, estId, R) {
   if (g && g.modo === 'semestral') return mediasSem(g, estId, R);
   if (g && g.modo === 'descritiva') { const l = (g.notas || {})[estId] || {}; return { macs: null, acp: null, mt: null, completa: !!l.n, nivel: l.n || null }; }
   const n = ((g && g.notas) || {})[estId] || {};
+  if (g && g.soma) { const sm = somaGrelha(g, g.colunas || [], n); return { macs: null, acp: null, mt: sm.mt, pct: sm.pct, pontos: sm.pontos, completa: sm.completa }; }
   const acs = (g.colunas || []).filter(c => c.tipo === 'ACS').map(c => n[c.id]).filter(v => typeof v === 'number');
   const acpCol = (g.colunas || []).find(c => c.tipo === 'ACP');
   const acp = acpCol && typeof n[acpCol.id] === 'number' ? n[acpCol.id] : null;
@@ -2737,10 +2791,11 @@ function validarPauta(g, estIds) {
     const tipo = c.tipo === 'ACP' ? 'ACP' : 'ACS';
     if (tipo === 'ACP' && colunas.some(x => x.tipo === 'ACP')) continue;
     vistos.add(id); const nomeCol = tipo === 'ACP' && String(c.nome || '').trim().toUpperCase() === 'ACP' ? 'AT' : c.nome;   // v6.2: a avaliação do fim do trimestre chama-se AT
-    colunas.push({ id, tipo, nome: txt(nomeCol, 16) || (tipo === 'ACP' ? 'AT' : 'ACS') });
+    colunas.push(Object.assign({ id, tipo, nome: txt(nomeCol, 16) || (tipo === 'ACP' ? 'AT' : 'ACS') }, g.soma ? { peso: c.peso } : {}));
   }
   if (!colunas.length) return 'A pauta precisa de pelo menos uma coluna de avaliação.';
   if (colunas.length > 10) return 'No máximo 10 colunas por trimestre.';
+  if (g.soma) { const r = validarSoma(g, colunas, g.notas, estIds); if (typeof r === 'string') return r; return Object.assign({ colunas, notas: r.notas, soma: r.soma }, lerObs(g.obs, estIds)); }
   const notas = {}, ids = new Set(colunas.map(c => c.id));
   for (const [est, linha] of Object.entries(g.notas || {})) {
     if (!estIds.has(est) || !linha || typeof linha !== 'object') continue;
@@ -3413,7 +3468,8 @@ const nivelDaTurma = t => CODIGO_NIVEL[t && t['Nivel']] || (t && t['Nivel']) || 
 const ehGeral = t => ['PRI', 'SEC'].includes(nivelDaTurma(t));
 function regrasGeral(esc) {
   const m = Number(esc && esc['Exame Min ESG2']);
-  return { paralelismo: !esc || esc['Paralelismo Pedagogico'] !== false, exame_min_1: 8, exame_min_2: m === 9 ? 9 : 10, progressao: !esc || esc['Progressao Ciclos'] !== false };
+  return { paralelismo: !esc || esc['Paralelismo Pedagogico'] !== false, exame_min_1: 8, exame_min_2: m === 9 ? 9 : 10, progressao: !esc || esc['Progressao Ciclos'] !== false,
+    modelo: esc && esc['Avaliacao Modelo'] === 'somatorio' ? 'somatorio' : 'media', lancamento: esc && esc['Avaliacao Lancamento'] === 'valores' ? 'valores' : 'pontos' };
 }
 const exameDefeito = (classe, nome) => /portugu/i.test(nome) || (classe !== '12ª' && /matem/i.test(nome));
 // c: { nivel, classe, ciclo, comExame, R } · L: [{ nome, mfd, exame, ex, e2 }] (acrescenta admitido, final, aprovado, aprov1 às disciplinas de exame)
@@ -3503,7 +3559,7 @@ async function anualTurma(escola, turma, op) {
   const ctx = { nivel, classe, ciclo, comExame, R };
   const linhaDe = e => {
     const L = D.map(d => {
-      const o = G[d.id] || {}, det = [1, 2, 3].map(t => { if (!o[t]) return null; const m = mediasPauta(o[t], e._id); return m.mt == null ? null : { macs: m.macs, at: m.acp, mt: m.mt }; });
+      const o = G[d.id] || {}, det = [1, 2, 3].map(t => { if (!o[t]) return null; const m = mediasPauta(o[t], e._id); return m.mt == null ? null : Object.assign({ macs: m.macs, at: m.acp, mt: m.mt }, m.pct != null ? { pct: m.pct } : {}); });
       const mts = det.map(x => x ? x.mt : null), todas = mts.every(v => v != null);
       const nf = ((o.f && o.f.notas) || {})[e._id] || {};
       return { id: d.id, nome: d.nome, exame: d.exame, det, mt: mts, mfd: todas ? arredU((mts[0] + mts[1] + mts[2]) / 3) : null,
@@ -3561,6 +3617,12 @@ app.post('/anual-guardar', exigeDireccao, rota(async (req, res) => {
   res.json(Object.assign({ ok: true }, await anualTurma(req.escola, turma)));
 }));
 app.post('/avaliacao-regras', exigeDireccao, rota(async (req, res) => { res.json({ ok: true, regras: regrasGeral(await obter('escola', req.escola)) }); }));
+app.post('/avaliacao-modelo-guardar', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, modelo = b.modelo === 'somatorio' ? 'somatorio' : 'media', lanc = b.lancamento === 'valores' ? 'valores' : 'pontos';
+  await mudar('escola', req.escola, { 'Avaliacao Modelo': modelo, 'Avaliacao Lancamento': lanc });
+  cachePainel.delete(req.escola);
+  res.json({ ok: true, modelo, lancamento: lanc });
+}));
 app.post('/avaliacao-regras-guardar', exigeSoDireccao, rota(async (req, res) => {
   const b = req.body || {};
   await mudar('escola', req.escola, { 'Paralelismo Pedagogico': b.paralelismo !== false, 'Exame Min ESG2': Number(b.exame_min_2) === 9 ? 9 : 10, 'Progressao Ciclos': b.progressao !== false });
@@ -3946,7 +4008,7 @@ app.post('/painel-indicadores', exigeDireccao, rota(async (req, res) => {
 //          PRECO_ESSENCIAL, PRECO_PRO (opcionais, MT por mês; por defeito 4900 e 12500)
 // ============================================================
 const PRECOS = { Essencial: Number(process.env.PRECO_ESSENCIAL || 4900), Pro: Number(process.env.PRECO_PRO || 12500), Rede: 0 };
-const LIMITES = { Essencial: 300, Pro: 1000, Rede: 0 };
+const LIMITES = { Essencial: 500, Pro: 1000, Rede: 0 };
 // v5.13: pagar vários meses de uma vez tem desconto (por defeito 30% em 3, 6 e 12 meses). Render: ASSINATURA_DESCONTO (opcional, %)
 const DESCONTO_ASS = Math.max(0, Math.min(90, Number(process.env.ASSINATURA_DESCONTO === undefined || process.env.ASSINATURA_DESCONTO === '' ? 30 : process.env.ASSINATURA_DESCONTO)));
 const PERIODOS_ASS = [{ meses: 1, desconto: 0 }, { meses: 3, desconto: DESCONTO_ASS }, { meses: 6, desconto: DESCONTO_ASS }, { meses: 12, desconto: DESCONTO_ASS }];
@@ -3959,6 +4021,12 @@ const taxaDe = v => limpa(Number(v || 0) * TAXA_PROPINAS / 100);
 // Valores em meticais escritos à mão: até 2 casas decimais, com vírgula ou ponto. Nunca arredonda.
 const valorMT = x => { const t = String(x == null ? '' : x).replace(/\s/g, '').replace(',', '.'); return /^\d+(\.\d{1,2})?$/.test(t) ? Number(t) : NaN; };
 const TOLERANCIA_DIAS = 7;
+// a escola filha segue a assinatura da principal (estado, prazos e plano)
+async function espelharFilhas(maeId) {
+  const m = await obter('escola', maeId).catch(() => null); if (!m || m['Escola Mae']) return;
+  const fs = await procurar('escola', [{ key: 'Escola Mae', constraint_type: 'equals', value: maeId }], 20).catch(() => []);
+  for (const f of fs) { await mudar('escola', f._id, { 'Estado': m['Estado'] || 'teste', 'Teste Ate': m['Teste Ate'] || null, 'Valida Ate': m['Valida Ate'] || null, 'Plano': m['Plano'] || 'Pro' }).catch(() => {}); cachePainel.delete(f._id); }
+}
 function situacaoEscola(e) {
   if (!e) return { estado: 'desconhecida' };
   if (e['Estado'] === 'suspensa') return { estado: 'suspensa', ate: null, dias: null };
@@ -3979,7 +4047,8 @@ const subOut = x => ({ id: x._id, plano: x['Plano'] || '', meses: Number(x['Mese
 app.post('/assinatura', exigeDireccao, rota(async (req, res) => {
   const [e, subs, ests] = await Promise.all([obter('escola', req.escola), procurarTodos('subscricao', daEscola(req.escola), 300), procurarTodos('estudante', daEscola(req.escola))]);
   const plano = e['Plano'] || 'Essencial', activos = ests.filter(x => (x['Estado'] || 'activo') === 'activo').length;
-  res.json({ ok: true, plano, preco: PRECOS[plano] || 0, limite: LIMITES[plano] || 0, estudantes: activos, situacao: situacaoEscola(e), tolerancia: TOLERANCIA_DIAS,
+  const maeA = e['Escola Mae'] ? await obter('escola', e['Escola Mae']).catch(() => null) : null;
+  res.json({ ok: true, incluida_em: maeA ? (maeA['Nome'] || 'escola principal') : '', plano, preco: PRECOS[plano] || 0, limite: LIMITES[plano] || 0, estudantes: activos, situacao: situacaoEscola(e), tolerancia: TOLERANCIA_DIAS,
     planos: Object.keys(PRECOS).map(k => ({ nome: k, preco: PRECOS[k], limite: LIMITES[k] })), periodos: PERIODOS_ASS,
     historico: subs.map(subOut).sort((a, b) => String(b.data || '').localeCompare(String(a.data || ''))) });
 }));
@@ -3989,7 +4058,10 @@ app.post('/assinatura-pagar', exigeSoDireccao, rota(async (req, res) => {
   if (!MOZ_WALLET) return erro(res, 500, 'O servidor ainda não tem a carteira configurada (MOZ_WALLET).');
   const meses = [1, 3, 6, 12].includes(Number(b.meses)) ? Number(b.meses) : 1;
   const e = await obter('escola', req.escola);
+  if (e['Escola Mae']) { const m = await obter('escola', e['Escola Mae']).catch(() => null); return erro(res, 400, 'A assinatura desta escola está incluída na de ' + ((m && m['Nome']) || 'escola principal') + '. Pague a partir dessa escola.'); }
   const plano = PRECOS[b.plano] !== undefined && b.plano !== 'Rede' ? b.plano : (e['Plano'] || 'Essencial');
+  const filhas = (await procurar('escola', [{ key: 'Escola Mae', constraint_type: 'equals', value: e._id }], 20).catch(() => [])).length;
+  if (filhas + 1 > (MAX_ESCOLAS[plano] || 1)) return erro(res, 400, 'Esta conta gere ' + (filhas + 1) + ' escolas. O plano ' + plano + ' permite ' + (MAX_ESCOLAS[plano] || 1) + '. Escolha o plano Pro (2 escolas) ou fale connosco para o plano Rede.');
   if (plano === 'Rede' || !PRECOS[plano]) return erro(res, 400, 'O plano Rede é combinado com a equipa do Gescolar. Fale connosco.');
   const ests = await procurarTodos('estudante', daEscola(req.escola));
   const activos = ests.filter(x => (x['Estado'] || 'activo') === 'activo').length;
@@ -4035,6 +4107,7 @@ async function aplicarSubscricao(x, b, estado) {
   const ate = novaValidade(e, Number(x['Meses'] || 1));
   await mudar('subscricao', x._id, { 'Estado': 'pago', 'Transacao': trx, 'Raw': raw, 'Pago Em': new Date().toISOString(), 'Valida Ate': ate });
   await mudar('escola', x['Escola'], { 'Valida Ate': ate, 'Estado': 'activa', 'Plano': x['Plano'] || e['Plano'] });
+  await espelharFilhas(x['Escola']);
   cachePainel.delete(x['Escola']);
   return { ok: true, estado: 'pago', valida_ate: ate };
 }
@@ -4208,6 +4281,7 @@ app.post('/pl/escola-guardar', exigePlataforma, rota(async (req, res) => {
   if (!Object.keys(mud).length) return erro(res, 400, 'Nada para guardar.');
   if (mud['Valida Ate'] && !mud['Estado'] && e['Estado'] !== 'suspensa') mud['Estado'] = 'activa';
   await mudar('escola', e._id, mud);
+  await espelharFilhas(e._id);
   if (b.sms && mud['Estado'] && tel9(e['Telefone']).length === 9) {
     const txtSms = mud['Estado'] === 'suspensa' ? 'Gescolar: o acesso de ' + (e['Nome'] || 'a escola') + ' foi suspenso. Fale connosco para regularizar a subscricao.'
       : mud['Estado'] === 'activa' && e['Estado'] === 'suspensa' ? 'Gescolar: o acesso de ' + (e['Nome'] || 'a escola') + ' foi reactivado.' : '';
@@ -4282,6 +4356,7 @@ app.post('/pl/assinatura-manual', exigePlataforma, rota(async (req, res) => {
   const id = await criar('subscricao', { 'Escola': e._id, 'Plano': plano, 'Meses': meses, 'Valor': valor, 'Metodo': metodo, 'Estado': 'pago', 'Transacao': txt(b.referencia, 120),
     'Pago Em': new Date().toISOString(), 'Valida Ate': ate, 'Raw': JSON.stringify({ manual: true, por, notas: txt(b.notas, 300), inicio }) });
   await mudar('escola', e._id, { 'Valida Ate': ate, 'Estado': 'activa', 'Plano': plano });
+  await espelharFilhas(e._id);
   cachePainel.delete(e._id);
   if (b.sms && tel9(e['Telefone']).length === 9) enviarSMS([e['Telefone']], 'Gescolar: a assinatura ' + plano + ' de ' + (e['Nome'] || 'a escola') + ' esta activa ate ' + new Date(ate).toISOString().slice(0, 10).split('-').reverse().join('/') + '. Obrigado.').catch(() => {});
   res.json({ ok: true, id, valida_ate: ate, situacao: situacaoEscola(Object.assign({}, e, { 'Valida Ate': ate, 'Estado': 'activa' })) });
@@ -4296,6 +4371,7 @@ app.post('/pl/assinatura-aprovar', exigePlataforma, rota(async (req, res) => {
   await mudar('subscricao', x._id, { 'Estado': 'pago', 'Pago Em': new Date().toISOString(), 'Valida Ate': ate,
     'Raw': String(x['Raw'] || '').slice(0, 3600) + ' | aprovada à mão por ' + ((eu && eu['Nome Completo']) || 'Plataforma') });
   await mudar('escola', e._id, { 'Valida Ate': ate, 'Estado': 'activa', 'Plano': x['Plano'] || e['Plano'] });
+  await espelharFilhas(e._id);
   cachePainel.delete(e._id);
   res.json({ ok: true, valida_ate: ate });
 }));
@@ -4308,7 +4384,7 @@ app.post('/pl/assinatura-anular', exigePlataforma, rota(async (req, res) => {
   let ate = null;
   if (eraPaga && (req.body || {}).tirar_meses) {   // tira os meses desta assinatura à validade da escola
     const e = await obter('escola', x['Escola']).catch(() => null);
-    if (e && e['Valida Ate']) { ate = somaMeses(e['Valida Ate'], -Number(x['Meses'] || 1)); await mudar('escola', e._id, { 'Valida Ate': ate }); cachePainel.delete(e._id); }
+    if (e && e['Valida Ate']) { ate = somaMeses(e['Valida Ate'], -Number(x['Meses'] || 1)); await mudar('escola', e._id, { 'Valida Ate': ate }); cachePainel.delete(e._id); await espelharFilhas(e._id); }
   }
   res.json({ ok: true, valida_ate: ate });
 }));
@@ -4406,6 +4482,46 @@ const userOut = u => ({ id: u._id, nome: u['Nome Completo'] || '', email: emailD
 app.post('/equipa', exigeSoDireccao, rota(async (req, res) => {
   const us = await procurarTodos('user', daEscola(req.escola), 200);
   res.json({ ok: true, eu: req.sessao.u, equipa: us.filter(u => ['Direccao', 'Secretaria'].includes(u['Papel'])).map(userOut).sort((a, b) => a.nome.localeCompare(b.nome, 'pt')) });
+}));
+// ---------- v6.12 · mais de uma escola na mesma conta ----------
+app.post('/escolas', exigeSoDireccao, rota(async (req, res) => {
+  const u = await obter('user', req.sessao.u), ids = escolasDaConta(u);
+  const lista = (await Promise.all(ids.map(id => obter('escola', id).catch(() => null)))).filter(Boolean);
+  const mae = lista.find(x => !x['Escola Mae'] && ids[0] === x._id) || lista.find(x => !x['Escola Mae']) || lista[0];
+  const plano = (mae && mae['Plano']) || 'Essencial', max = MAX_ESCOLAS[plano] || 1;
+  res.json({ ok: true, activa: req.escola, plano, maximo: max, pode_adicionar: lista.length < max && !!mae && mae._id === (lista.find(x => !x['Escola Mae']) || {})._id,
+    escolas: lista.map(x => ({ id: x._id, nome: x['Nome'] || '', subdominio: x['Subdominio'] || '', provincia: x['Provincia'] || '', niveis: (x['Niveis'] || []).map(n => CODIGO_NIVEL[n] || n), principal: !x['Escola Mae'] })) });
+}));
+app.post('/escola-mudar', exigeSoDireccao, rota(async (req, res) => {
+  const alvo = String((req.body || {}).escola || ''), u = await obter('user', req.sessao.u);
+  if (!escolasDaConta(u).includes(alvo)) return erro(res, 404, 'Esta escola não pertence à sua conta.');
+  await mudar('user', u._id, { 'Escola': alvo, 'Escolas': escolasDaConta(u) }); esquecerConta(u._id);
+  res.json(await abrirSessao(u._id, req.sessao.pl === 1, alvo));
+}));
+app.post('/escola-adicionar', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, u = await obter('user', req.sessao.u), ids = escolasDaConta(u);
+  const actual = await obter('escola', req.escola), maeId = actual['Escola Mae'] || actual._id, mae = maeId === actual._id ? actual : await obter('escola', maeId);
+  if (!ids.includes(maeId)) return erro(res, 403, 'Só quem gere a escola principal pode acrescentar escolas.');
+  const plano = mae['Plano'] || 'Essencial', max = MAX_ESCOLAS[plano] || 1;
+  if (ids.length >= max) return erro(res, 400, plano === 'Essencial' ? 'O plano Essencial tem uma escola. Passe para o plano Pro para gerir duas escolas na mesma conta.' : 'O plano ' + plano + ' permite ' + max + ' escolas, e já tem ' + ids.length + '.' + (plano === 'Pro' ? ' Fale connosco para o plano Rede.' : ''));
+  if (travao('escola-add|' + u._id, 5, 60)) return erro(res, 429, 'Muitas tentativas. Espere um pouco.');
+  const nome = txt(b.nome, 120), nuit = soDigitos(b.nuit), provincia = txt(b.provincia, 40);
+  const niveis = Array.isArray(b.niveis) ? [...new Set(b.niveis.map(x => String(x).toUpperCase()))].filter(k => NIVEIS[k]) : [];
+  if (nome.length < 4) return erro(res, 400, 'Escreva o nome da escola.');
+  if (nuit.length !== 9) return erro(res, 400, 'O NUIT tem 9 dígitos.');
+  if (!PROVINCIAS.includes(provincia)) return erro(res, 400, 'Escolha a província.');
+  if (!niveis.length) return erro(res, 400, 'Escolha pelo menos um tipo de ensino.');
+  const nvErro = niveisValidos(niveis); if (nvErro) return erro(res, 400, nvErro);
+  if ((await procurar('escola', [{ key: 'NUIT', constraint_type: 'equals', value: nuit }], 1)).length) return erro(res, 409, 'Já existe uma instituição registada com este NUIT.');
+  let sub = slug(b.subdominio || nome) || 'escola';
+  if ((await procurar('escola', [{ key: 'Subdominio', constraint_type: 'equals', value: sub }], 1)).length) sub = (sub + '-' + crypto.randomBytes(2).toString('hex')).slice(0, 34);
+  const hoje = new Date();
+  const id = await criar('escola', { 'Nome': nome, 'NUIT': nuit, 'Provincia': provincia, 'Cidade': txt(b.cidade, 80), 'Telefone': txt(b.telefone, 30), 'Email': txt(b.email, 120) || mae['Email'] || '',
+    'Subdominio': sub, 'Niveis': niveis.map(k => NIVEIS[k]), 'Plano': plano, 'Estado': mae['Estado'] || 'teste', 'Teste Ate': mae['Teste Ate'] || null, 'Valida Ate': mae['Valida Ate'] || null, 'Escola Mae': maeId,
+    'Ano Lectivo': String(mae['Ano Lectivo'] || hoje.getFullYear()), 'Dia Limite': 10, 'Multa Percent': 10, 'Multa Max': 25,
+    'Nota Aprovacao': 10, 'Nota Dispensa': 14, 'Formula Media': 'MT = (2 x MACS + AT) / 3', 'SMS Creditos': SMS_INICIAIS, 'SMS Usados': 0 });
+  await mudar('user', u._id, { 'Escolas': ids.concat([id]) }); esquecerConta(u._id);
+  res.json({ ok: true, id, nome, subdominio: sub, acesso: linkFamilias(sub) });
 }));
 app.post('/equipa-criar', exigeSoDireccao, rota(async (req, res) => {
   const b = req.body || {};
