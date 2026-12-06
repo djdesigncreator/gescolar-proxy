@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.11.0';
+const VERSAO = 'gescolar-proxy 6.11.1';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -1080,6 +1080,25 @@ function lerDocsEnviados(lista) {   // [{nome, entregue, ficheiro:{nome,dados}}]
   return (Array.isArray(lista) ? lista : []).slice(0, 20).map(d => ({ nome: txt(d && d.nome, 120), entregue: !!(d && (d.entregue || (d.ficheiro && d.ficheiro.dados))), ficheiro: d && d.ficheiro && d.ficheiro.dados ? d.ficheiro : null })).filter(d => d.nome);
 }
 const DOC_TIPOS = { pdf: 1, jpg: 1, jpeg: 1, png: 1, webp: 1 };
+// v6.11.1: o conteúdo tem de ser mesmo do tipo que o nome diz (um «foto.jpg» que é uma página web ou um programa é recusado)
+function conteudoBate(ext, base64) {
+  const h = Buffer.from(String(base64).slice(0, 64), 'base64'), a = h.toString('latin1');
+  const comeca = (...b) => b.every((x, i) => h[i] === x);
+  switch (String(ext || '').toLowerCase()) {
+    case 'pdf': return a.startsWith('%PDF');
+    case 'jpg': case 'jpeg': return comeca(0xFF, 0xD8, 0xFF);
+    case 'png': return comeca(0x89, 0x50, 0x4E, 0x47);
+    case 'gif': return a.startsWith('GIF8');
+    case 'webp': return a.startsWith('RIFF') && a.slice(8, 12) === 'WEBP';
+    case 'docx': case 'xlsx': case 'pptx': case 'odt': case 'ods': case 'odp': return comeca(0x50, 0x4B, 0x03, 0x04);
+    case 'doc': case 'xls': case 'ppt': return comeca(0xD0, 0xCF, 0x11, 0xE0);
+    case 'mp3': return a.startsWith('ID3') || (h[0] === 0xFF && (h[1] & 0xE0) === 0xE0);
+    case 'm4a': case 'mp4': return a.slice(4, 8) === 'ftyp';
+    case 'ogg': case 'opus': return a.startsWith('OggS');
+    case 'txt': case 'csv': { const t = Buffer.from(String(base64).slice(0, 4000), 'base64').toString('utf8').toLowerCase(); return !/<\s*(script|html|!doctype|iframe|svg|object|embed)/.test(t) && !t.includes('\u0000'); }
+    default: return false;
+  }
+}
 async function guardarDocumento(escolaId, dono, f) {
   const nome = nomeFicheiroLimpo(f.nome), ext = ((nome.match(/\.([a-z0-9]{2,5})$/i) || [])[1] || '').toLowerCase();
   if (!DOC_TIPOS[ext]) throw pub('Os documentos têm de ser PDF ou imagem (JPG, PNG).');
@@ -1087,6 +1106,7 @@ async function guardarDocumento(escolaId, dono, f) {
   if (!/^[A-Za-z0-9+/]+=*$/.test(dados)) throw pub('O ficheiro chegou estragado. Tente outra vez.');
   const bytes = Math.floor(dados.length * 3 / 4);
   if (bytes > 5 * 1048576) throw pub('Cada documento pode ter no máximo 5 MB.');
+  if (!conteudoBate(ext, dados)) throw pub('O ficheiro ' + nome + ' não é um ' + ext.toUpperCase() + ' verdadeiro. Envie um PDF ou uma fotografia (JPG, PNG).');
   if (travao('docs:' + escolaId, 400, 60)) throw pub('Foram enviados muitos documentos na última hora. Tente mais tarde.');
   return BUNNY_OK ? await guardarFicheiroBunny('/' + escolaId + '/docs/' + dono + '/' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex') + '/' + nome, dados) : await guardarFicheiroBubble(nome, dados);
 }
@@ -1855,7 +1875,8 @@ async function prepararCobranca(req, ids) {
   if (!Array.isArray(ids) || !ids.length) { const e = new Error('Escolha pelo menos uma mensalidade.'); e.publico = 400; throw e; }
   const escola = await resumoEscola(req.escola);
   const ps = [];
-  for (const id of ids.map(String)) {
+  if (ids.length > 60) { const e = new Error('Escolha no máximo 60 valores de cada vez.'); e.publico = 400; throw e; }
+  for (const id of [...new Set(ids.map(String))]) {   // v6.11.1: o mesmo valor repetido na lista conta uma só vez
     const p = await daMinhaEscola('propina', id, req.escola);
     if (p['Estado'] === 'paga') { const e = new Error('Uma das mensalidades escolhidas já está paga.'); e.publico = 409; throw e; }
     if (p['Estado'] === 'anulada') { const e = new Error('Uma das mensalidades escolhidas foi anulada.'); e.publico = 409; throw e; }
@@ -6175,6 +6196,7 @@ app.post('/chat/enviar', exigeChat, rota(async (req, res) => {
     const bytes = Math.floor(dados.length * 3 / 4) - (dados.endsWith('==') ? 2 : dados.endsWith('=') ? 1 : 0);
     if (bytes > CHAT_MAX_MB * 1048576) return erro(res, 400, 'O ficheiro tem mais de ' + CHAT_MAX_MB + ' MB.');
     if (bytes < 1) return erro(res, 400, 'O ficheiro está vazio.');
+    if (!conteudoBate(ext, dados)) return erro(res, 400, 'O ficheiro ' + nome + ' não é o que o nome diz. Envie o ficheiro original.');
     if (travao('chatfx:' + req.escola, 300, 60)) return erro(res, 429, 'A escola enviou muitos ficheiros na última hora. Tente mais tarde.');
     campos['Ficheiro URL'] = BUNNY_OK
       ? await guardarFicheiroBunny('/' + req.escola + '/chat/' + x.c._id + '/' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex') + '/' + nome, dados)
