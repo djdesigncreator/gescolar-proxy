@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.12.3';
+const VERSAO = 'gescolar-proxy 6.13.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -2291,7 +2291,7 @@ async function dadosRecibo(pag) {
   }).sort((a, b) => String(a.vencimento || '').localeCompare(String(b.vencimento || '')));
   const recebido = pag['Recebido Por'] ? await obter('user', pag['Recebido Por']).catch(() => null) : null;
   return {
-    escola: escola ? escolaFactura(escola) : { nome: '' },
+    escola: escola ? escolaFactura(escola) : { nome: '' }, interno: true,
     id: pag._id, documento: pag['Documento'] || '', data: pag['Pago Em'] || pag['Created Date'] || null,
     metodo: pag['Metodo'] || '', referencia: pag['Referencia'] || '', transacao: pag['Transacao'] || '', telefone: pag['Telefone'] || '',
     valor: Number(pag['Valor'] || 0), multa: Number(pag['Multa Incluida'] || 0),
@@ -4492,6 +4492,105 @@ app.post('/equipa', exigeSoDireccao, rota(async (req, res) => {
   const us = await procurarTodos('user', daEscola(req.escola), 200);
   res.json({ ok: true, eu: req.sessao.u, equipa: us.filter(u => ['Direccao', 'Secretaria'].includes(u['Papel'])).map(userOut).sort((a, b) => a.nome.localeCompare(b.nome, 'pt')) });
 }));
+// ============================================================
+//  v6.13 · CONTABILIDADE E PRIMAVERA (estrutura)
+//  Cada escola escolhe quem emite o documento de cada pagamento:
+//    'gescolar'  → o Gescolar emite um recibo interno (sem valor fiscal), como sempre
+//    'primavera' → a factura-recibo oficial é emitida pelo Primavera da escola (Jasmin, na internet, ou V10 com Web API)
+//  Quem tem outro programa de contabilidade usa a exportação (/contabilidade-exportar).
+//  Nesta versão: configuração, teste da ligação e exportação. A emissão automática pelo Primavera liga-se por escola
+//  depois de testada com uma conta real (Escola → Primavera Emissao = true).
+//  Escola: Facturacao Modo · Primavera Tipo (jasmin|v10) · Jasmin Conta · Jasmin Subscricao · Jasmin Client Id
+//          V10 Url · V10 Utilizador · V10 Empresa · V10 Linha · Primavera Testada · Primavera Emissao
+//  O segredo (client secret do Jasmin ou palavra-passe do V10) fica cifrado na coluna «segredo», fora dos dados.
+// ============================================================
+const chaveCofre = () => crypto.createHash('sha256').update(SESSION_SECRET + '|cofre-primavera').digest();
+function cifrar(txtClaro) { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', chaveCofre(), iv); const d = Buffer.concat([c.update(String(txtClaro), 'utf8'), c.final()]); return 'v1.' + iv.toString('base64url') + '.' + c.getAuthTag().toString('base64url') + '.' + d.toString('base64url'); }
+function decifrar(s) { try { const [v, iv, tag, d] = String(s || '').split('.'); if (v !== 'v1') return ''; const c = crypto.createDecipheriv('aes-256-gcm', chaveCofre(), Buffer.from(iv, 'base64url')); c.setAuthTag(Buffer.from(tag, 'base64url')); return Buffer.concat([c.update(Buffer.from(d, 'base64url')), c.final()]).toString('utf8'); } catch (e) { return ''; } }
+const contabOut = e => ({ modo: e['Facturacao Modo'] === 'primavera' ? 'primavera' : 'gescolar', tipo: e['Primavera Tipo'] === 'v10' ? 'v10' : 'jasmin',
+  jasmin: { conta: e['Jasmin Conta'] || '', subscricao: e['Jasmin Subscricao'] || '', client_id: e['Jasmin Client Id'] || '' },
+  v10: { url: e['V10 Url'] || '', utilizador: e['V10 Utilizador'] || '', empresa: e['V10 Empresa'] || '', linha: e['V10 Linha'] === 'executive' ? 'executive' : 'professional' },
+  tem_segredo: e['Primavera Segredo'] === true, testada: e['Primavera Testada'] || null, emissao_activa: e['Primavera Emissao'] === true && e['Facturacao Modo'] === 'primavera' });
+app.post('/contabilidade', exigeDireccao, rota(async (req, res) => { res.json({ ok: true, config: contabOut(await obter('escola', req.escola)) }); }));
+// só aceitamos endereços públicos para o V10: nunca a rede interna do servidor do Gescolar
+async function urlPublico(u) {
+  let x; try { x = new URL(String(u || '')); } catch (e) { return null; }
+  if (!['https:', 'http:'].includes(x.protocol) || x.username || x.password) return null;
+  const dns = require('dns').promises, net = require('net');
+  const ips = net.isIP(x.hostname) ? [{ address: x.hostname }] : await dns.lookup(x.hostname, { all: true }).catch(() => []);
+  if (!ips.length) return null;
+  const privado = ip => { const p = ip.split('.').map(Number);
+    if (net.isIPv6(ip)) return /^(::1?$|f[cd]|fe[89ab]|::ffff:)/i.test(ip);
+    return p[0] === 10 || p[0] === 127 || p[0] === 0 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168) || (p[0] === 169 && p[1] === 254) || (p[0] === 100 && p[1] >= 64 && p[1] <= 127) || p[0] >= 224; };
+  if (ips.some(i => privado(i.address))) return null;
+  return x.origin + x.pathname.replace(/\/+$/, '');
+}
+app.post('/contabilidade-guardar', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, modo = b.modo === 'primavera' ? 'primavera' : 'gescolar', tipo = b.tipo === 'v10' ? 'v10' : 'jasmin';
+  const mud = { 'Facturacao Modo': modo, 'Primavera Tipo': tipo };
+  if (modo === 'primavera') {
+    if (tipo === 'jasmin') {
+      const j = b.jasmin || {}, conta = txt(j.conta, 60), sub = txt(j.subscricao, 60), cid = txt(j.client_id, 120);
+      if (!/^[\w.-]{2,60}$/.test(conta) || !/^[\w.-]{2,60}$/.test(sub)) return erro(res, 400, 'Escreva a conta e a subscrição do Jasmin (aparecem no endereço: my.jasminsoftware.com/CONTA/SUBSCRIÇÃO).');
+      if (cid.length < 3) return erro(res, 400, 'Escreva o Client ID da aplicação criada no portal da Cegid.');
+      Object.assign(mud, { 'Jasmin Conta': conta, 'Jasmin Subscricao': sub, 'Jasmin Client Id': cid });
+    } else {
+      const v = b.v10 || {}, url = await urlPublico(v.url);
+      if (!url) return erro(res, 400, 'O endereço da Web API do Primavera tem de ser público e começar por https:// (ex.: https://primavera.aescola.co.mz:2018).');
+      if (txt(v.utilizador, 60).length < 2 || txt(v.empresa, 30).length < 1) return erro(res, 400, 'Escreva o utilizador e o código da empresa no Primavera.');
+      Object.assign(mud, { 'V10 Url': url, 'V10 Utilizador': txt(v.utilizador, 60), 'V10 Empresa': txt(v.empresa, 30), 'V10 Linha': v.linha === 'executive' ? 'executive' : 'professional' });
+    }
+    const seg = String(b.segredo || '');
+    if (seg) { if (seg.length > 300) return erro(res, 400, 'O segredo é demasiado comprido.'); await rpc('gs_segredo_mudar', { p_tipo: 'escola', p_id: req.escola, p_segredo: cifrar(seg) }); mud['Primavera Segredo'] = true; mud['Primavera Testada'] = null; }
+  }
+  await mudar('escola', req.escola, mud);
+  res.json({ ok: true, config: contabOut(await obter('escola', req.escola)) });
+}));
+app.post('/contabilidade-testar', exigeSoDireccao, rota(async (req, res) => {
+  if (travao('prim-teste|' + req.escola, 10, 10)) return erro(res, 429, 'Muitos testes seguidos. Espere alguns minutos.');
+  const e = await obter('escola', req.escola), c = contabOut(e);
+  const seg = decifrar(await rpc('gs_segredo', { p_tipo: 'escola', p_id: req.escola }).catch(() => ''));
+  if (!seg) return erro(res, 400, c.tipo === 'jasmin' ? 'Falta guardar o Client Secret.' : 'Falta guardar a palavra-passe do utilizador do Primavera.');
+  let url, corpo;
+  if (c.tipo === 'jasmin') { url = process.env.JASMIN_TOKEN_URL || 'https://identity.primaverabss.com/connect/token'; corpo = { grant_type: 'client_credentials', scope: 'application', client_id: c.jasmin.client_id, client_secret: seg }; }
+  else { const base = await urlPublico(c.v10.url); if (!base) return erro(res, 400, 'O endereço da Web API já não é válido. Guarde-o de novo.');
+    url = base + '/WebApi/token'; corpo = { username: c.v10.utilizador, password: seg, company: c.v10.empresa, instance: 'Default', line: c.v10.linha, grant_type: 'password' }; }
+  let r, d = null;
+  try { r = await fetch(url, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' }, body: new URLSearchParams(corpo).toString(), signal: AbortSignal.timeout(20000) }); d = await r.json().catch(() => null); }
+  catch (x) { console.error('[primavera] teste', String(x.message).slice(0, 120)); return res.json({ ok: true, ligou: false, motivo: c.tipo === 'v10' ? 'Não foi possível chegar ao servidor do Primavera. Confirme o endereço e se o servidor aceita ligações de fora.' : 'Não foi possível chegar ao serviço da Cegid. Tente de novo dentro de minutos.' }); }
+  const ligou = r.ok && !!(d && d.access_token);
+  if (ligou) await mudar('escola', req.escola, { 'Primavera Testada': new Date().toISOString() });
+  res.json({ ok: true, ligou, motivo: ligou ? '' : (r.status === 400 || r.status === 401 ? 'O Primavera recusou os dados de acesso. Confirme ' + (c.tipo === 'jasmin' ? 'o Client ID e o Client Secret.' : 'o utilizador, a palavra-passe e a empresa.') : 'O Primavera respondeu com o código ' + r.status + '.'), testada: ligou ? new Date().toISOString() : null });
+}));
+// exportação para a contabilidade: clientes, documentos (um por linha paga) e outras entradas, entre duas datas
+app.post('/contabilidade-exportar', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {}, hoje = hojeMZ().data, de = dataOk(b.de) ? String(b.de) : hoje.slice(0, 8) + '01', ate = dataOk(b.ate) ? String(b.ate) : hoje;
+  if (ate < de) return erro(res, 400, 'A data final é antes da inicial.');
+  if ((Date.parse(ate) - Date.parse(de)) / 864e5 > 370) return erro(res, 400, 'Exporte no máximo um ano de cada vez.');
+  const f = daEscola(req.escola), dia = iso => iso ? new Date(new Date(iso).getTime() + 2 * 3600e3).toISOString().slice(0, 10) : '';
+  const [pags, ests, encs, props, ents, ts] = await Promise.all([procurarTodos('pagamento', f, 20000), procurarTodos('estudante', f, 20000), procurarTodos('encarregado', f, 20000), procurarTodos('propina', f, 60000),
+    procurarTodos('entrada', f, 20000).catch(() => []), procurarTodos('turma', f)]);
+  const E = Object.fromEntries(ests.map(x => [x._id, x])), EN = Object.fromEntries(encs.map(x => [x._id, x])), P = Object.fromEntries(props.map(x => [x._id, x])), T = Object.fromEntries(ts.map(x => [x._id, x['Nome'] || '']));
+  const MET = { balcao: 'Numerário', mpesa: 'M-Pesa', emola: 'e-Mola', cartao: 'Cartão' }, TIPO = { propina: 'Mensalidade', extra: 'Outro valor', repeticao: 'Repetição', inscricao: 'Taxa de inscrição', matricula: 'Taxa de matrícula' };
+  const docs = [], clientes = new Map();
+  for (const p of pags.filter(x => x['Estado'] === 'pago' && dia(x['Pago Em']) >= de && dia(x['Pago Em']) <= ate).sort((a, c) => String(a['Pago Em']).localeCompare(String(c['Pago Em'])))) {
+    const est = E[p['Estudante']] || {}, enc = EN[p['Encarregado'] || est['Encarregado']] || null;
+    const cod = est['Numero'] || p['Estudante'] || '';
+    if (cod && !clientes.has(cod)) clientes.set(cod, { codigo: cod, nome: est['Nome'] || '', turma: T[est['Turma']] || '', encarregado: enc ? (enc['Nome'] || '') : '', telefone: enc ? (enc['Telefone'] || '') : (est['Telefone'] || ''), email: enc ? (enc['Email'] || '') : '' });
+    const linhas = (p['Propinas'] || []).map(id => P[id]).filter(Boolean);
+    for (const l of (linhas.length ? linhas : [null])) {
+      const valor = l ? Number(l['Valor'] || 0) : Number(p['Valor'] || 0), multa = l ? Number(l['Multa'] || 0) : 0;
+      docs.push({ data: dia(p['Pago Em']), documento: p['Documento'] || '', cliente: cod, nome: est['Nome'] || '', tipo: l ? (TIPO[l['Tipo'] || 'propina'] || 'Outro valor') : 'Pagamento', descricao: l ? (l['Descricao'] || 'Propina') : 'Pagamento',
+        valor, multa, total: valor + multa, metodo: MET[p['Metodo']] || p['Metodo'] || '', referencia: p['Transacao'] && p['Transacao'] !== 'numerario' ? p['Transacao'] : (p['Referencia'] || '') });
+    }
+  }
+  const entradas = ents.filter(x => x['Estado'] !== 'anulada' && x['Data'] >= de && x['Data'] <= ate).sort((a, c) => String(a['Data']).localeCompare(String(c['Data'])))
+    .map(x => ({ data: x['Data'], categoria: x['Categoria'] || 'Outro', descricao: x['Descricao'] || '', valor: Number(x['Valor'] || 0), metodo: MET_ENTRADA[x['Metodo']] || 'Numerário', pagador: x['Pagador'] || '', referencia: x['Referencia'] || '' }));
+  const esc = await obter('escola', req.escola);
+  res.json({ ok: true, de, ate, escola: { nome: esc['Nome'] || '', nuit: esc['NUIT'] || '' }, clientes: [...clientes.values()], documentos: docs, entradas,
+    totais: { documentos: docs.reduce((a, x) => a + x.total, 0), entradas: entradas.reduce((a, x) => a + x.valor, 0), pagamentos: new Set(docs.map(x => x.documento)).size } });
+}));
+
 // ---------- v6.12 · mais de uma escola na mesma conta ----------
 app.post('/escolas', exigeSoDireccao, rota(async (req, res) => {
   const u = await obter('user', req.sessao.u), ids = escolasDaConta(u);
