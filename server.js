@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.12.0';
+const VERSAO = 'gescolar-proxy 6.12.3';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -3617,6 +3617,15 @@ app.post('/anual-guardar', exigeDireccao, rota(async (req, res) => {
   res.json(Object.assign({ ok: true }, await anualTurma(req.escola, turma)));
 }));
 app.post('/avaliacao-regras', exigeDireccao, rota(async (req, res) => { res.json({ ok: true, regras: regrasGeral(await obter('escola', req.escola)) }); }));
+// v6.12.3 · mudar só a forma de avaliar de um curso técnico: por competências (C / AC) ou com notas (média ou percentagem)
+app.post('/ensino-curso-avaliacao', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, c = await daMinhaEscola('curso', String(b.id || ''), req.escola);
+  if ((CODIGO_NIVEL[c['Nivel']] || c['Nivel']) !== 'TEC') return erro(res, 400, 'Só os cursos do ensino técnico-profissional podem ser avaliados por competências.');
+  const av = b.avaliacao === 'classica' ? 'classica' : 'competencias';
+  await mudar('curso', c._id, { 'Avaliacao': av });
+  cachePainel.delete(req.escola);
+  res.json({ ok: true, id: c._id, nome: c['Nome'] || '', avaliacao: av });
+}));
 app.post('/avaliacao-modelo-guardar', exigeSoDireccao, rota(async (req, res) => {
   const b = req.body || {}, modelo = b.modelo === 'somatorio' ? 'somatorio' : 'media', lanc = b.lancamento === 'valores' ? 'valores' : 'pontos';
   await mudar('escola', req.escola, { 'Avaliacao Modelo': modelo, 'Avaliacao Lancamento': lanc });
