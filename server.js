@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.15.0';
+const VERSAO = 'gescolar-proxy 6.17.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -364,6 +364,38 @@ app.use(async (req, res, next) => {
   if (!s) return next();   // token inválido ou expirado: cada rota responde 401
   try { if (await contaValida(s)) return next(); } catch (e) { console.error('[sessão]', e.message); return next(); }
   erro(res, 401, 'A sessão terminou. Entre outra vez.');
+});
+// v6.17 · SUBSCRIÇÃO TERMINADA = SÓ CONSULTA
+//   A escola continua a entrar e a ver tudo, mas as rotas que registam ou alteram dados respondem 402.
+//   Ficam sempre livres: renovar a assinatura, mudar de escola, exportar, e levantar o saldo (o dinheiro é da escola).
+const ROTAS_ESCRITA = new Set(('anual-guardar aula-estado aula-marcar autorizado-apagar autorizado-guardar avisar-devedores chamada-guardar cobranca-guardar cobranca-extra cobranca-extra-anular codigo-acesso-guardar ' +
+  'codigo-licao-estado codigo-licao-guardar codigo-pergunta-estado codigo-pergunta-guardar comunicado-apagar comunicado-guardar conducao-docs-guardar curso-apagar curso-guardar disciplina-apagar disciplina-guardar disciplinas-modelo ' +
+  'ensino-curso-apagar ensino-curso-guardar entrada-guardar escola-guardar estudante-documentos-guardar estudante-saida estudante-turma exame-marcar exame-resultado falta-justificar familias-convite horario-guardar ia-apreciacoes ' +
+  'importar-estudantes inscrever inscricao-codigo-acesso inscricao-estado inscricao-online-matricular inscricao-online-recusar link-estado link-guardar matricular pagar pagar-balcao pauta-guardar pautas-publicar plano-visto ' +
+  'professor-apagar professor-assiduidade-guardar professor-convite professor-guardar professores-convite propinas-gerar sms-teste tecnico-estagio-guardar teorica-apagar teorica-guardar turma-apagar turma-guardar viatura-apagar viatura-guardar ' +
+  'avaliacao-modelo-guardar avaliacao-regras-guardar contabilidade-emissao contabilidade-guardar contabilidade-reemitir contabilidade-testar ensino-curso-avaliacao ensino-modelo-guardar entrada-anular equipa-criar equipa-estado escola-adicionar ' +
+  'matriculas-config-guardar multas-regras-guardar renovar-matriculas renovar-por-resultado repeticao-cobrar sms-recarregar taxas-guardar ' +
+  'prof/pauta-guardar prof/chamada-guardar prof/aula-estado prof/diario-guardar prof/plano-guardar prof/plano-apagar prof/plano-ia prof/ia-apreciacoes').split(/\s+/).map(x => '/' + x));
+const cacheConsulta = new Map();   // escola → { bloq, ate, exp }
+async function soConsulta(escolaId) {
+  const c = cacheConsulta.get(escolaId); if (c && c.exp > Date.now()) return c;
+  const e = await obter('escola', escolaId).catch(() => null), sit = situacaoEscola(e);
+  const n = { bloq: sit.estado === 'expirada', ate: sit.ate || null, exp: Date.now() + 20e3 };
+  cacheConsulta.set(escolaId, n); if (cacheConsulta.size > 5000) cacheConsulta.clear();
+  return n;
+}
+app.use(async (req, res, next) => {
+  if (req.method !== 'POST') return next();
+  const caminho = req.path.replace(/\/+$/, '');
+  const escreve = ROTAS_ESCRITA.has(caminho) || /^\/(?:documento|ficheiro|upload|chat)[\w/-]*(?:enviar|guardar|apagar|criar|upload)$/.test(caminho);
+  if (!escreve) return next();
+  const s = sessaoDo(req); if (!s || !s.e || s.pl) return next();
+  if (!['Direccao', 'Secretaria', 'Professor'].includes(s.p)) return next();
+  try { const c = await soConsulta(s.e); if (!c.bloq) return next();
+    const dia = c.ate ? new Date(new Date(c.ate).getTime() + 2 * 3600e3).toISOString().slice(0, 10).split('-').reverse().join('/') : '';
+    return res.status(402).json({ ok: false, so_consulta: true, erro: s.p === 'Professor' ? 'A subscrição do Gescolar desta escola terminou. Pode consultar tudo, mas não registar nem alterar. Fale com a Direcção.'
+      : 'A subscrição do Gescolar terminou' + (dia ? ' a ' + dia : '') + '. Pode consultar tudo, mas não registar nem alterar dados. Renove em Conta → Assinatura do Gescolar para voltar a trabalhar.' }); }
+  catch (e) { console.error('[consulta]', e.message); return next(); }
 });
 // para as rotas seguintes (pautas, propinas…): exige sessão válida
 function exigeSessao(req, res, next) {
@@ -1027,8 +1059,17 @@ const TIPOS_MAT = { nova: 'Nova matrícula', renovacao: 'Renovação', transfere
 //   Escola → Taxa Inscricao Activa (yes/no) · Taxa Inscricao Valor (number) · Taxa Inscricao Obrigatoria (yes/no) · o mesmo com «Matricula»
 function taxasEscola(e) {
   const um = k => { const valor = Math.max(0, Math.round(Number((e && e['Taxa ' + k + ' Valor']) || 0))); return { activa: !!(e && e['Taxa ' + k + ' Activa'] === true) && valor > 0, valor, obrigatoria: !!(e && e['Taxa ' + k + ' Obrigatoria'] === true) }; };
-  return { inscricao: um('Inscricao'), matricula: um('Matricula') };
+  return { inscricao: um('Inscricao'), matricula: um('Matricula'), outras: outrasCobrancas(e && e['Taxas Outras']) };
 }
+// v6.16 · outras cobranças da matrícula, criadas pela escola (uniforme, material, cartão de estudante, seguro…)
+//   Escola → Taxas Outras (texto JSON): [{ id, nome, valor, quando: 'novos' | 'todos', obrigatoria }], até 10
+const MAX_OUTRAS = 10;
+function outrasCobrancas(v) {
+  const l = Array.isArray(v) ? v : lerJSON(v, []);
+  return (Array.isArray(l) ? l : []).map(x => ({ id: String((x && x.id) || '').replace(/[^\w-]/g, '').slice(0, 24), nome: txt(x && x.nome, 60), valor: Math.round(Number(x && x.valor) || 0), quando: x && x.quando === 'novos' ? 'novos' : 'todos', obrigatoria: !!(x && x.obrigatoria) }))
+    .filter(x => x.id && x.nome.length >= 2 && x.valor >= 1).slice(0, MAX_OUTRAS);
+}
+const nomeTaxa = t => NOME_TAXA[t.k] || t.nome || 'Outra cobrança';
 const NOME_TAXA = { inscricao: 'Taxa de inscrição', matricula: 'Taxa de matrícula' };
 // taxas a cobrar numa matrícula. A inscrição só se cobra a quem entra de novo (não nas renovações); a matrícula cobra-se sempre.
 function taxasDaMatricula(cfg, tipo, origem, online) {
@@ -1040,6 +1081,9 @@ function taxasDaMatricula(cfg, tipo, origem, online) {
   }
   if (online && online.matricula > 0) l.push({ k: 'matricula', valor: online.matricula, obrigatoria: t.matricula.obrigatoria, paga: !!online.pagas });
   else if (t.matricula.activa) l.push({ k: 'matricula', valor: t.matricula.valor, obrigatoria: t.matricula.obrigatoria });
+  // as outras cobranças nunca se pagam na inscrição online: ficam na conta do estudante quando a matrícula é confirmada
+  const renov = tipo === 'renovacao' || origem === 'renovacao';
+  for (const o of (t.outras || [])) if (!(renov && o.quando === 'novos')) l.push({ k: 'outra-' + o.id, nome: o.nome, valor: o.valor, obrigatoria: o.obrigatoria });
   return l;
 }
 // cria as taxas como valores a pagar do estudante; as recebidas no balcão ficam logo pagas com recibo; as pagas online ficam pagas sem novo recibo
@@ -1047,13 +1091,13 @@ async function criarTaxas(escolaId, est, taxas, ano, quemId) {
   const venc = new Date(Date.now() + 15 * 864e5); venc.setUTCHours(21, 59, 0, 0);
   const out = [], balcao = [];
   for (const t of taxas) {
-    const linha = { 'Escola': escolaId, 'Estudante': est._id, 'Turma': est['Turma'] || '', 'Ano Lectivo': ano, 'Tipo': t.k, 'Mes': 0, 'Descricao': NOME_TAXA[t.k] + ' · ' + ano, 'Valor': t.valor,
+    const linha = { 'Escola': escolaId, 'Estudante': est._id, 'Turma': est['Turma'] || '', 'Ano Lectivo': ano, 'Tipo': NOME_TAXA[t.k] ? t.k : 'taxa', 'Mes': 0, 'Descricao': nomeTaxa(t) + ' · ' + ano, 'Valor': t.valor,
       'Vencimento': venc.toISOString(), 'Multa': 0, 'Total': t.valor, 'Estado': 'aberta' };
     if (est['Encarregado']) linha['Encarregado'] = est['Encarregado'];
     if (t.paga) Object.assign(linha, { 'Estado': 'paga', 'Pago Em': new Date().toISOString(), 'Pago Via': 'inscricao online' });
     const id = await criar('propina', linha);
     if (t.recebida && !t.paga) balcao.push({ id, valor: t.valor });
-    out.push({ id, tipo: t.k, descricao: linha['Descricao'], valor: t.valor, paga: !!(t.paga || t.recebida) });
+    out.push({ id, tipo: linha['Tipo'], descricao: linha['Descricao'], valor: t.valor, paga: !!(t.paga || t.recebida) });
   }
   let recibo = '', pagamento = '';
   if (balcao.length) {
@@ -1265,7 +1309,7 @@ async function matricularCore(escolaId, b) {
   const recebidas = Array.isArray(b.taxas_recebidas) ? b.taxas_recebidas.map(String) : [];
   const taxas = taxasDaMatricula(cfg, tipo, b.origem, b.taxas_online || null).map(t => Object.assign(t, { recebida: recebidas.includes(t.k) }));
   if (b.origem === 'balcao') { const falta = taxas.filter(t => t.obrigatoria && !t.recebida);
-    if (falta.length) { const e = pub('Para concluir a matrícula é obrigatório receber: ' + falta.map(t => NOME_TAXA[t.k].toLowerCase() + ' (' + t.valor + ' MT)').join(' e ') + '. Marque «Recebi agora» depois de receber o valor.'); e.publico = 402; e.taxas = true; throw e; } }
+    if (falta.length) { const e = pub('Para concluir a matrícula é obrigatório receber: ' + falta.map(t => (NOME_TAXA[t.k] ? NOME_TAXA[t.k].toLowerCase() : '«' + t.nome + '»') + ' (' + t.valor + ' MT)').join(', ') + '. Marque «Recebi agora» depois de receber o valor.'); e.publico = 402; e.taxas = true; throw e; } }
   return naFilaSMS('turma|' + escolaId, async () => {
     // turma: a escolhida (se tiver vaga) ou a primeira com vaga da classe/curso; se estiverem todas cheias, cria a seguinte
     let turma, criada = false, alvo;
@@ -1376,6 +1420,21 @@ app.post('/taxas-guardar', exigeSoDireccao, rota(async (req, res) => {
     if (valor < 0 || valor > 500000) return erro(res, 400, 'O valor da ' + NOME_TAXA[k].toLowerCase() + ' parece errado. Verifique.');
     if (t.activa && valor < 1) return erro(res, 400, 'Escreva o valor da ' + NOME_TAXA[k].toLowerCase() + ', ou escolha «Não cobra».');
     tx['Taxa ' + K + ' Activa'] = !!t.activa; tx['Taxa ' + K + ' Valor'] = valor; tx['Taxa ' + K + ' Obrigatoria'] = !!t.activa && !!t.obrigatoria;
+  }
+  if (b.outras !== undefined) {
+    const bruto = Array.isArray(b.outras) ? b.outras.filter(x => x && (txt(x.nome, 60) || String(x.valor || '') !== '')) : [];
+    if (bruto.length > MAX_OUTRAS) return erro(res, 400, 'Pode criar até ' + MAX_OUTRAS + ' outras cobranças.');
+    const vistos = new Set(), lista = [];
+    for (const x of bruto) {
+      const nome = txt(x.nome, 60), valor = Math.round(num(x.valor, 0));
+      if (nome.length < 2) return erro(res, 400, 'Escreva o nome de cada cobrança (por exemplo: Uniforme).');
+      if (valor < 1 || valor > 500000) return erro(res, 400, 'Escreva o valor da cobrança «' + nome + '», em meticais.');
+      if (vistos.has(nome.toLowerCase())) return erro(res, 400, 'Há duas cobranças com o nome «' + nome + '».');
+      vistos.add(nome.toLowerCase());
+      let id = String(x.id || '').replace(/[^\w-]/g, '').slice(0, 24); if (!id || lista.some(y => y.id === id)) id = crypto.randomBytes(5).toString('hex');
+      lista.push({ id, nome, valor, quando: x.quando === 'novos' ? 'novos' : 'todos', obrigatoria: !!x.obrigatoria });
+    }
+    tx['Taxas Outras'] = JSON.stringify(lista);
   }
   await mudar('escola', req.escola, tx);
   res.json({ ok: true, taxas: taxasEscola(await obter('escola', req.escola)) });
@@ -3064,7 +3123,7 @@ app.post('/cobranca-extra', exigeDireccao, rota(async (req, res) => {
 }));
 app.post('/cobranca-extra-anular', exigeDireccao, rota(async (req, res) => {
   const p = await daMinhaEscola('propina', String((req.body || {}).id || ''), req.escola);
-  if (!['extra', 'repeticao', 'inscricao', 'matricula'].includes(p['Tipo'])) return erro(res, 400, 'Só se anulam aqui os valores acrescentados à mão. As mensalidades não.');
+  if (!['extra', 'repeticao', 'inscricao', 'matricula', 'taxa'].includes(p['Tipo'])) return erro(res, 400, 'Só se anulam aqui os valores acrescentados à mão. As mensalidades não.');
   if (p['Estado'] === 'paga') return erro(res, 400, 'Este valor já foi pago: não pode ser anulado.');
   await mudar('propina', p._id, { 'Estado': 'anulada', 'Anulada Por': req.sessao.u });
   cachePainel.delete(req.escola);
@@ -4032,7 +4091,9 @@ const limpa = n => Number(Number(n || 0).toFixed(6));
 const taxaDe = v => limpa(Number(v || 0) * TAXA_PROPINAS / 100);
 // Valores em meticais escritos à mão: até 2 casas decimais, com vírgula ou ponto. Nunca arredonda.
 const valorMT = x => { const t = String(x == null ? '' : x).replace(/\s/g, '').replace(',', '.'); return /^\d+(\.\d{1,2})?$/.test(t) ? Number(t) : NaN; };
-const TOLERANCIA_DIAS = 7;
+// v6.17: quando a subscrição (ou o teste) termina, a escola fica só em consulta. ASSINATURA_TOLERANCIA dá dias extra antes disso (0 por defeito).
+const TOLERANCIA_DIAS = Math.max(0, Math.min(30, Number(process.env.ASSINATURA_TOLERANCIA || 0) || 0));
+const AVISO_DIAS = 5;
 // a escola filha segue a assinatura da principal (estado, prazos e plano)
 async function espelharFilhas(maeId) {
   const m = await obter('escola', maeId).catch(() => null); if (!m || m['Escola Mae']) return;
@@ -4048,6 +4109,40 @@ function situacaoEscola(e) {
   const base = e['Valida Ate'] ? 'activa' : 'teste';
   return { estado: dias >= 0 ? base : (dias >= -TOLERANCIA_DIAS ? 'tolerancia' : 'expirada'), ate: fim, dias };
 }
+// avisos da subscrição: 5 dias antes de terminar e quando termina. Vão por email à Direcção e por SMS ao telemóvel da escola.
+let avisosAgora = false;
+async function avisosAssinatura() {
+  if (avisosAgora || !DADOS_OK) return; avisosAgora = true;
+  try {
+    const escolas = await procurarTodos('escola', [], 5000);
+    for (const e of escolas) {
+      if (e['Escola Mae'] || e['Estado'] === 'suspensa') continue;
+      const sit = situacaoEscola(e); if (!sit.ate) continue;
+      const antes = ['activa', 'teste'].includes(sit.estado) && sit.dias >= 0 && sit.dias <= AVISO_DIAS && e['Aviso Fim'] !== sit.ate;
+      const depois = sit.estado === 'expirada' && sit.dias >= -30 && e['Aviso Terminou'] !== sit.ate;
+      if (!antes && !depois) continue;
+      const nome = e['Nome'] || 'a escola', teste = !e['Valida Ate'], oque = teste ? 'O período de teste' : 'A subscrição';
+      const dia = new Date(new Date(sit.ate).getTime() + 2 * 3600e3).toISOString().slice(0, 10).split('-').reverse().join('/'), link = linkPagina('direccao') + '#assinatura';
+      const titulo = antes ? (sit.dias <= 0 ? oque + ' termina hoje' : oque + ' termina em ' + sit.dias + (sit.dias === 1 ? ' dia' : ' dias')) : oque + ' terminou';
+      const blocos = antes
+        ? [{ p: oque + ' do Gescolar de ' + nome + ' termina a ' + dia + '.' }, { p: 'Renove antes dessa data para a escola continuar a trabalhar sem interrupção. Paga-se por M-Pesa, e-Mola ou cartão, em Conta → Assinatura do Gescolar.' }, { botao: 'Renovar agora', link }, { nota: 'Depois de ' + dia + ', a escola continua a poder consultar tudo, mas deixa de poder registar ou alterar dados até renovar.' }]
+        : [{ p: oque + ' do Gescolar de ' + nome + ' terminou a ' + dia + '.' }, { p: 'A escola está agora só em consulta: a equipa entra e vê tudo, mas não pode matricular, cobrar, lançar notas nem alterar dados. Os dados estão guardados.' }, { botao: 'Renovar agora', link }, { nota: 'Assim que o pagamento for confirmado, tudo volta ao normal.' }];
+      const us = (await procurarTodos('user', daEscola(e._id), 200).catch(() => [])).filter(u => u['Papel'] === 'Direccao' && u['Activo'] !== false);
+      const emails = [...new Set(us.map(emailDoUser).filter(emailOk))];
+      let enviados = 0;
+      for (const em of emails) { const r = await enviarEmail(em, 'Gescolar: ' + titulo.charAt(0).toLowerCase() + titulo.slice(1), emailGescolar(nome, titulo, blocos), textoDeBlocos(titulo, blocos)).catch(() => ({ ok: false })); if (r && r.ok) enviados++; }
+      const tel = tel9(e['Telefone']);
+      if (tel.length === 9) { const r = await enviarSMS([tel], antes ? 'Gescolar: ' + (teste ? 'o periodo de teste' : 'a subscricao') + ' de ' + nome + ' termina a ' + dia + '. Renove em Conta > Assinatura para continuar a trabalhar.'
+        : 'Gescolar: ' + (teste ? 'o periodo de teste' : 'a subscricao') + ' de ' + nome + ' terminou. A escola esta so em consulta ate renovar em Conta > Assinatura.').catch(() => ({ ok: false })); if (r && r.ok) enviados++; }
+      // só fica marcado se alguma mensagem saiu; senão tenta outra vez na próxima volta
+      if (enviados) await mudar('escola', e._id, antes ? { 'Aviso Fim': sit.ate } : { 'Aviso Terminou': sit.ate }).catch(() => {});
+    }
+  } catch (x) { console.error('[avisos assinatura]', x.message); }
+  finally { avisosAgora = false; }
+}
+setInterval(() => { avisosAssinatura(); }, 3 * 3600e3).unref();
+if (process.env.NODE_ENV === 'test' && process.env.PRIMAVERA_LOCAL === '1') app.post('/_teste/avisos-assinatura', rota(async (req, res) => { await avisosAssinatura(); res.json({ ok: true }); }));   // só nos testes automáticos
+setTimeout(() => { avisosAssinatura(); }, 90e3).unref();
 function somaMeses(iso, meses) { const d = new Date(iso); d.setUTCMonth(d.getUTCMonth() + meses); return d.toISOString(); }
 function novaValidade(e, meses) {
   const fim = e['Valida Ate'] || e['Teste Ate'];
@@ -4441,18 +4536,16 @@ app.post('/senha-pedir', rota(async (req, res) => {
     return res.json({ ok: true, pedido, destino: 'o contacto associado a essa conta, se ela existir' });
   }
   const tel = tel9(u['Telefone']);
-  // v5.25: por SMS (gasta um crédito da escola); sem telemóvel ou sem SMS, vai para o email da conta
-  let destino = '';
-  if (tel.length === 9) {
-    const msg = 'Gescolar: o seu codigo para criar uma nova palavra-passe e ' + codigo + '. Valido 10 minutos. Nao partilhe este codigo.';
-    const r = u['Escola'] ? await smsEscola(u['Escola'], [tel], msg, { semEmail: true }) : await enviarSMS([tel], msg);
-    if (r.ok) destino = mascarar(tel);
-  }
-  if (!destino) {
-    const blocos = [{ p: 'Pediu para criar uma nova palavra-passe no Gescolar. Use este código:' }, { codigo }, { nota: 'O código vale 10 minutos. Se não foi você, ignore este email: a sua palavra-passe continua igual.' }];
-    const m = await enviarEmail(email, 'Gescolar: código para nova palavra-passe', emailGescolar('', 'Nova palavra-passe', blocos), textoDeBlocos('Nova palavra-passe', blocos));
-    if (m.ok) destino = mascararEmail(email);
-  }
+  // v6.17: o código segue sempre para o email da conta e, havendo telemóvel, também por SMS (gasta um crédito da escola)
+  const destinos = [];
+  const blocos = [{ p: 'Pediu para criar uma nova palavra-passe no Gescolar. Use este código:' }, { codigo }, { nota: 'O código vale 10 minutos. Se não foi você, ignore este email: a sua palavra-passe continua igual.' }];
+  const [m, r] = await Promise.all([
+    enviarEmail(email, 'Gescolar: código para nova palavra-passe', emailGescolar('', 'Nova palavra-passe', blocos), textoDeBlocos('Nova palavra-passe', blocos)).catch(() => ({ ok: false })),
+    tel.length === 9 ? (() => { const msg = 'Gescolar: o seu codigo para criar uma nova palavra-passe e ' + codigo + '. Valido 10 minutos. Nao partilhe este codigo.';
+      return (u['Escola'] ? smsEscola(u['Escola'], [tel], msg, { semEmail: true }) : enviarSMS([tel], msg)).catch(() => ({ ok: false })); })() : Promise.resolve({ ok: false })]);
+  if (m && m.ok) destinos.push(mascararEmail(email));
+  if (r && r.ok) destinos.push(mascarar(tel));
+  const destino = destinos.join(' e ');
   if (!destino) return erro(res, 502, 'Não foi possível enviar o código agora. Tente de novo dentro de um minuto.');
   pedidosAcesso.set(pedido, { tipo: 'senha', id: u._id, email, hash: hashCodigo(pedido + codigo), exp: Date.now() + 600e3, tent: 0 });
   res.json({ ok: true, pedido, destino });
@@ -4599,7 +4692,7 @@ app.post('/contabilidade-exportar', exigeDireccao, rota(async (req, res) => {
   const [pags, ests, encs, props, ents, ts] = await Promise.all([procurarTodos('pagamento', f, 20000), procurarTodos('estudante', f, 20000), procurarTodos('encarregado', f, 20000), procurarTodos('propina', f, 60000),
     procurarTodos('entrada', f, 20000).catch(() => []), procurarTodos('turma', f)]);
   const E = Object.fromEntries(ests.map(x => [x._id, x])), EN = Object.fromEntries(encs.map(x => [x._id, x])), P = Object.fromEntries(props.map(x => [x._id, x])), T = Object.fromEntries(ts.map(x => [x._id, x['Nome'] || '']));
-  const MET = { balcao: 'Numerário', mpesa: 'M-Pesa', emola: 'e-Mola', cartao: 'Cartão' }, TIPO = { propina: 'Mensalidade', extra: 'Outro valor', repeticao: 'Repetição', inscricao: 'Taxa de inscrição', matricula: 'Taxa de matrícula' };
+  const MET = { balcao: 'Numerário', mpesa: 'M-Pesa', emola: 'e-Mola', cartao: 'Cartão' }, TIPO = { propina: 'Mensalidade', extra: 'Outro valor', repeticao: 'Repetição', inscricao: 'Taxa de inscrição', matricula: 'Taxa de matrícula', taxa: 'Outra cobrança' };
   const docs = [], clientes = new Map();
   for (const p of pags.filter(x => x['Estado'] === 'pago' && dia(x['Pago Em']) >= de && dia(x['Pago Em']) <= ate).sort((a, c) => String(a['Pago Em']).localeCompare(String(c['Pago Em'])))) {
     const est = E[p['Estudante']] || {}, enc = EN[p['Encarregado'] || est['Encarregado']] || null;
