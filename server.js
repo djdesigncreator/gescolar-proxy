@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.18.0';
+const VERSAO = 'gescolar-proxy 6.19.1';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -4824,6 +4824,27 @@ async function primDocumento(escolaId, c, p, cliente, est, linhas, pag) {
   return { id: txt(String(id || ''), 80), numero: txt(num ? p.doc + ' ' + p.serie + '/' + num : String(id || 'criado'), 60) };
 }
 // Zumbo Cloud: uma «venda a dinheiro» por pagamento. O external_ref torna o pedido repetível sem duplicar documentos.
+// procura o cliente pelo nome (e telefone, se houver); se não existir, cria-o. Devolve o id ou '' (a venda segue na mesma, só com o nome).
+async function zumboCliente(chave, cliente) {
+  const H = { 'Authorization': 'Bearer ' + chave, 'Content-Type': 'application/json', 'Accept': 'application/json' };
+  const pedir = async (metodo, caminho, corpo) => {
+    let r, t;
+    try { r = await fetch(ZUMBO_API + caminho, { method: metodo, redirect: 'manual', headers: H, body: corpo ? JSON.stringify(corpo) : undefined, signal: AbortSignal.timeout(PRIM_ESPERA) }); t = await r.text(); }
+    catch (x) { throw new PrimErro('O Zumbo Cloud não respondeu a tempo. O Gescolar tenta de novo sozinho.', 'rede'); }
+    if (r.status === 429 || r.status >= 500) throw new PrimErro('O Zumbo Cloud está ocupado. O Gescolar tenta de novo sozinho.', 'rede');
+    let d = null; try { d = JSON.parse(t); } catch (x) { d = null; }
+    return { ok: r.ok, d };
+  };
+  const igual = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase(), dig = v => String(v || '').replace(/\D/g, '').slice(-9);
+  const g = await pedir('GET', '/customers?limit=50&offset=0&search=' + encodeURIComponent(cliente.name));
+  const lista = g.ok && g.d ? (Array.isArray(g.d.data) ? g.d.data : (Array.isArray(g.d) ? g.d : [])) : [];
+  const mesmos = lista.filter(x => x && x.id && igual(x.name, cliente.name));
+  const ja = (cliente.phone && mesmos.find(x => dig(x.phone) === dig(cliente.phone))) || (mesmos.length === 1 ? mesmos[0] : null);
+  if (ja) return String(ja.id);
+  const c = await pedir('POST', '/customers', cliente);
+  const o = c.ok && c.d ? (c.d.data || c.d) : null;
+  return o && o.id ? String(o.id) : '';
+}
 const ZUMBO_MET = { balcao: 'cash', mpesa: 'mpesa', emola: 'emola', cartao: 'card', banco: 'transfer' };
 async function zumboEmitir(escolaId, c, est, enc, linhas, pag) {
   const chave = segredoServe(c) ? decifrar(await rpc('gs_segredo', { p_tipo: 'escola', p_id: escolaId }).catch(() => '')) : '';
@@ -4831,13 +4852,17 @@ async function zumboEmitir(escolaId, c, est, enc, linhas, pag) {
   const iva = Number(c.zumbo.iva || 0), semIva = v => iva > 0 ? Math.round(v / (1 + iva / 100) * 100) / 100 : v;   // o total do documento tem de ser o valor pago
   const tel = soDigitos((enc && enc['Telefone']) || est['Telefone'] || ''), email = c.zumbo.email && enc && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(enc['Email'] || '') ? enc['Email'] : '';
   const cliente = { name: txt(est['Nome'] || (enc && enc['Nome']) || 'Estudante', 80), country_code: 'MZ' };
-  if (est['Zumbo Cliente']) cliente.id = est['Zumbo Cliente'];
   if (tel.length === 9) cliente.phone = '+258' + tel;
   if (email) cliente.email = email;
-  const corpo = { external_ref: 'GS-' + pag._id, external_system: 'gescolar', customer: cliente, payment_method: ZUMBO_MET[pag['Metodo']] || 'other', currency: 'MZN', send_email: !!email,
+  // v6.19.1: o Zumbo só reconhece o cliente por id, NUIT ou email. Sem isso a venda saía como «Consumidor Final».
+  //   Por isso o cliente é procurado/criado primeiro em /customers e a venda leva o id dele.
+  let cid = est['Zumbo Cliente'] || '';
+  if (!cid) { cid = await zumboCliente(chave, cliente); if (cid && est._id) await mudar('estudante', est._id, { 'Zumbo Cliente': String(cid).slice(0, 80) }).catch(() => {}); }
+  if (cid) cliente.id = cid;
+  const corpo = { external_ref: 'GS-' + pag._id, external_system: 'gescolar', customer: cliente, customer_name: cliente.name, payment_method: ZUMBO_MET[pag['Metodo']] || 'other', currency: 'MZN', send_email: !!email,
     notes: txt('Gescolar ' + (pag['Documento'] || '') + (est['Numero'] ? ' · estudante n.º ' + est['Numero'] : ''), 120),
     lines: linhas.map(l => ({ title: l.descricao, description: l.descricao, quantity: 1, unit_price: semIva(l.valor), vat_rate: iva })) };
-  if (est['Zumbo Cliente']) corpo.customer_id = est['Zumbo Cliente'];
+  if (cid) corpo.customer_id = cid;
   const refp = pag['Transacao'] && pag['Transacao'] !== 'numerario' ? pag['Transacao'] : (pag['Referencia'] || ''); if (refp) corpo.payment_reference = txt(refp, 60);
   let r, texto;
   try { r = await fetch(ZUMBO_API + '/cash-sales', { method: 'POST', redirect: 'manual', headers: { 'Authorization': 'Bearer ' + chave, 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(corpo), signal: AbortSignal.timeout(PRIM_ESPERA) }); texto = await r.text(); }
@@ -4846,7 +4871,7 @@ async function zumboEmitir(escolaId, c, est, enc, linhas, pag) {
   if (!r.ok) throw new PrimErro(r.status === 401 || r.status === 403 ? 'O Zumbo Cloud recusou a chave (revogada ou sem permissão de escrita).' : 'O Zumbo Cloud não aceitou o documento: ' + txt(String((d && (d.message || d.error)) || texto || ('código ' + r.status)), 200), r.status === 401 || r.status === 403 ? 'config' : (r.status === 429 || r.status >= 500 ? 'rede' : 'recusa'));
   const o = (d && d.data) || d || {};
   if (!o.document_number && !o.id) throw new PrimErro('O Zumbo Cloud respondeu sem número de documento.', 'rede');
-  if (o.customer_id && est._id && est['Zumbo Cliente'] !== o.customer_id) await mudar('estudante', est._id, { 'Zumbo Cliente': String(o.customer_id).slice(0, 80) }).catch(() => {});
+  if (o.customer_id && est._id && !cid) await mudar('estudante', est._id, { 'Zumbo Cliente': String(o.customer_id).slice(0, 80) }).catch(() => {});
   return { id: txt(String(o.id || ''), 80), numero: txt(String(o.document_number || o.id), 60) };
 }
 async function primEmitir(pagId, manual) {

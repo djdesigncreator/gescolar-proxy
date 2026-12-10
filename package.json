@@ -1,6 +1,6 @@
 {
   "name": "gescolar-proxy",
-  "version": "6.18.0",
+  "version": "6.19.1",
   "description": "Servidor do Gescolar (Render + Supabase)",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
