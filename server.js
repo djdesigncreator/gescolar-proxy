@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.14.0';
+const VERSAO = 'gescolar-proxy 6.15.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -418,7 +418,8 @@ async function resumoEscola(id) {
 // v6.11 · multas progressivas: até 5 níveis { dias de atraso → valor em MT }. Vale o nível mais alto já atingido (não somam).
 function niveisMulta(v) {
   const l = Array.isArray(v) ? v : lerJSON(v, []);
-  return (Array.isArray(l) ? l : []).map(x => ({ dias: Math.round(Number(x && x.dias)), valor: Math.round(Number(x && x.valor)) })).filter(x => x.dias >= 1 && x.dias <= 365 && x.valor >= 1).sort((a, c) => a.dias - c.dias).slice(0, 5);
+  // v6.14.1: cada nível pode ser um valor em meticais (un: 'mt') ou uma percentagem da mensalidade (un: 'pct')
+  return (Array.isArray(l) ? l : []).map(x => { const pct = !!x && x.un === 'pct', v = Number(x && x.valor); return { dias: Math.round(Number(x && x.dias)), valor: pct ? Math.round(v * 10) / 10 : Math.round(v), un: pct ? 'pct' : 'mt' }; }).filter(x => x.dias >= 1 && x.dias <= 365 && (x.un === 'pct' ? x.valor >= 0.1 && x.valor <= 100 : x.valor >= 1)).sort((a, c) => a.dias - c.dias).slice(0, 5);
 }
 const PLATAFORMA_EMAILS = (process.env.PLATAFORMA_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
 // v6.12 · uma conta da Direcção pode gerir mais de uma escola (plano Pro: 2; Rede: até 10). User → Escolas (lista de ids).
@@ -1766,7 +1767,7 @@ function calcPropina(p, regras) {
   let multa = 0;
   if (temMulta && regras.multa_tipo === 'niveis') {   // dias de atraso contados a partir do dia limite; aplica-se o nível mais alto já atingido
     const dias = Math.floor((Date.now() - venc.getTime()) / 864e5);
-    for (const n of (regras.multa_niveis || [])) if (dias >= n.dias) multa = n.valor;
+    for (const n of (regras.multa_niveis || [])) if (dias >= n.dias) multa = n.un === 'pct' ? Math.round(valor * n.valor / 100) : n.valor;
     return { valor, multa, total: valor + multa, estado: 'atrasada', meses_atraso: meses, dias_atraso: dias };
   }
   if (temMulta && regras.multa_tipo === 'fixo') { multa = Math.max(0, Number(regras.multa_valor || 0)) * vezes; const tecto = Number(regras.multa_valor_max || 0); if (tecto > 0) multa = Math.min(multa, tecto); multa = Math.round(multa); }
@@ -1806,10 +1807,11 @@ app.post('/multas-regras-guardar', exigeSoDireccao, rota(async (req, res) => {
   if (bruto.length > 5) return erro(res, 400, 'Pode configurar até 5 níveis de multa.');
   for (const x of bruto) { const d = Number(x.dias), v = Number(x.valor);
     if (!(d >= 1 && d <= 365) || d !== Math.round(d)) return erro(res, 400, 'Em cada nível, os dias de atraso vão de 1 a 365.');
-    if (!(v >= 1 && v <= 100000)) return erro(res, 400, 'Em cada nível, escreva o valor da multa em meticais.'); }
+    if (x.un === 'pct') { if (!(v >= 0.1 && v <= 100)) return erro(res, 400, 'Em cada nível em percentagem, escreva um valor entre 0,1 e 100.'); }
+    else if (!(v >= 1 && v <= 100000)) return erro(res, 400, 'Em cada nível, escreva o valor da multa em meticais.'); }
   const niveis = niveisMulta(bruto);
   if (new Set(niveis.map(n => n.dias)).size !== niveis.length) return erro(res, 400, 'Há dois níveis com os mesmos dias de atraso.');
-  for (let k = 1; k < niveis.length; k++) if (niveis[k].valor < niveis[k - 1].valor) return erro(res, 400, 'A multa não pode baixar com mais dias de atraso: reveja os valores dos níveis.');
+  for (let k = 1; k < niveis.length; k++) if (niveis[k].un === niveis[k - 1].un && niveis[k].valor < niveis[k - 1].valor) return erro(res, 400, 'A multa não pode baixar com mais dias de atraso: reveja os valores dos níveis.');
   if (tipo === 'niveis' && !niveis.length) return erro(res, 400, 'Preencha pelo menos um nível: dias de atraso e valor da multa.');
   const dia = Math.round(num(b.dia_limite, 10)), pct = num(b.percent, 0), max = num(b.percent_max, 0), valor = Math.round(num(b.valor, 0)), vmax = Math.round(num(b.valor_max, 0));
   if (dia < 1 || dia > 28) return erro(res, 400, 'O dia limite de pagamento vai de 1 a 28.');
@@ -2292,7 +2294,7 @@ async function dadosRecibo(pag) {
   }).sort((a, b) => String(a.vencimento || '').localeCompare(String(b.vencimento || '')));
   const recebido = pag['Recebido Por'] ? await obter('user', pag['Recebido Por']).catch(() => null) : null;
   return {
-    escola: escola ? escolaFactura(escola) : { nome: '' }, interno: true, primavera: pag['Prim Estado'] ? { estado: pag['Prim Estado'], numero: pag['Prim Estado'] === 'emitida' ? (pag['Prim Numero'] || '') : '' } : null,
+    escola: escola ? escolaFactura(escola) : { nome: '' }, interno: true, primavera: pag['Prim Estado'] ? { estado: pag['Prim Estado'], numero: pag['Prim Estado'] === 'emitida' ? (pag['Prim Numero'] || '') : '', sistema: pag['Prim Sistema'] || 'Primavera' } : null,
     id: pag._id, documento: pag['Documento'] || '', data: pag['Pago Em'] || pag['Created Date'] || null,
     metodo: pag['Metodo'] || '', referencia: pag['Referencia'] || '', transacao: pag['Transacao'] || '', telefone: pag['Telefone'] || '',
     valor: Number(pag['Valor'] || 0), multa: Number(pag['Multa Incluida'] || 0),
@@ -4508,10 +4510,15 @@ app.post('/equipa', exigeSoDireccao, rota(async (req, res) => {
 const chaveCofre = () => crypto.createHash('sha256').update(SESSION_SECRET + '|cofre-primavera').digest();
 function cifrar(txtClaro) { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', chaveCofre(), iv); const d = Buffer.concat([c.update(String(txtClaro), 'utf8'), c.final()]); return 'v1.' + iv.toString('base64url') + '.' + c.getAuthTag().toString('base64url') + '.' + d.toString('base64url'); }
 function decifrar(s) { try { const [v, iv, tag, d] = String(s || '').split('.'); if (v !== 'v1') return ''; const c = crypto.createDecipheriv('aes-256-gcm', chaveCofre(), Buffer.from(iv, 'base64url')); c.setAuthTag(Buffer.from(tag, 'base64url')); return Buffer.concat([c.update(Buffer.from(d, 'base64url')), c.final()]).toString('utf8'); } catch (e) { return ''; } }
-const contabOut = e => ({ modo: e['Facturacao Modo'] === 'primavera' ? 'primavera' : 'gescolar', tipo: e['Primavera Tipo'] === 'v10' ? 'v10' : 'jasmin',
+// v6.15: terceiro modo, 'zumbo' → o documento fiscal é emitido pelo Zumbo Cloud da escola (API com chave da empresa)
+const contabOut = e => ({ modo: ['primavera', 'zumbo'].includes(e['Facturacao Modo']) ? e['Facturacao Modo'] : 'gescolar', tipo: e['Primavera Tipo'] === 'v10' ? 'v10' : 'jasmin',
+  zumbo: { iva: Number(e['Zumbo IVA'] || 0), email: e['Zumbo Email'] === true, empresa: e['Zumbo Empresa'] || '' }, segredo_de: e['Segredo De'] || '',
   jasmin: { conta: e['Jasmin Conta'] || '', subscricao: e['Jasmin Subscricao'] || '', client_id: e['Jasmin Client Id'] || '' },
   v10: { url: e['V10 Url'] || '', utilizador: e['V10 Utilizador'] || '', empresa: e['V10 Empresa'] || '', linha: e['V10 Linha'] === 'executive' ? 'executive' : 'professional' },
-  tem_segredo: e['Primavera Segredo'] === true, testada: e['Primavera Testada'] || null, emissao_activa: e['Primavera Emissao'] === true && e['Facturacao Modo'] === 'primavera' });
+  tem_segredo: e['Primavera Segredo'] === true, testada: e['Primavera Testada'] || null, emissao_activa: e['Primavera Emissao'] === true && ['primavera', 'zumbo'].includes(e['Facturacao Modo']) });
+// a quem pertence o segredo guardado: nunca se envia a palavra-passe de um programa a outro
+const segredoDe = c => c.modo === 'zumbo' ? 'zumbo' : c.tipo;
+const segredoServe = c => !c.segredo_de ? c.modo !== 'zumbo' : c.segredo_de === segredoDe(c);
 app.post('/contabilidade', exigeDireccao, rota(async (req, res) => { const e = await obter('escola', req.escola); res.json({ ok: true, config: contabOut(e), emissao: primCfg(e) }); }));
 // só aceitamos endereços públicos para o V10: nunca a rede interna do servidor do Gescolar
 async function urlPublico(u) {
@@ -4527,8 +4534,19 @@ async function urlPublico(u) {
   return x.origin + x.pathname.replace(/\/+$/, '');
 }
 app.post('/contabilidade-guardar', exigeSoDireccao, rota(async (req, res) => {
-  const b = req.body || {}, modo = b.modo === 'primavera' ? 'primavera' : 'gescolar', tipo = b.tipo === 'v10' ? 'v10' : 'jasmin';
-  const mud = { 'Facturacao Modo': modo, 'Primavera Tipo': tipo };
+  const b = req.body || {}, modo = ['primavera', 'zumbo'].includes(b.modo) ? b.modo : 'gescolar', tipo = b.tipo === 'v10' ? 'v10' : 'jasmin';
+  const antes = contabOut(await obter('escola', req.escola)), novoC = { modo, tipo }, seg0 = String(b.segredo || '');
+  const mud = { 'Facturacao Modo': modo };
+  if (modo !== 'zumbo') mud['Primavera Tipo'] = tipo;
+  // mudar de programa desliga a emissão e pede teste novo; o segredo antigo deixa de servir
+  if (antes.modo !== modo || (modo === 'primavera' && antes.tipo !== tipo)) { mud['Primavera Emissao'] = false; mud['Primavera Testada'] = null; if (antes.tem_segredo && !seg0 && (antes.segredo_de || antes.tipo) !== segredoDe(novoC)) mud['Primavera Segredo'] = false; }
+  if (modo === 'zumbo') {
+    const z = b.zumbo || {}, iva = num(z.iva, 0);
+    if (iva < 0 || iva > 100) return erro(res, 400, 'A taxa de IVA vai de 0 a 100.');
+    if (seg0 && !/^zce_[\w-]{8,200}$/.test(seg0.trim())) return erro(res, 400, 'A chave do Zumbo Cloud começa por zce_ (Configurações → API, no Zumbo).');
+    Object.assign(mud, { 'Zumbo IVA': Math.round(iva * 100) / 100, 'Zumbo Email': z.email === true });
+    if (seg0) { await rpc('gs_segredo_mudar', { p_tipo: 'escola', p_id: req.escola, p_segredo: cifrar(seg0.trim()) }); Object.assign(mud, { 'Primavera Segredo': true, 'Primavera Testada': null, 'Segredo De': 'zumbo' }); primTokens.delete(req.escola); }
+  }
   if (modo === 'primavera') {
     if (tipo === 'jasmin') {
       const j = b.jasmin || {}, conta = txt(j.conta, 60), sub = txt(j.subscricao, 60), cid = txt(j.client_id, 120);
@@ -4542,7 +4560,7 @@ app.post('/contabilidade-guardar', exigeSoDireccao, rota(async (req, res) => {
       Object.assign(mud, { 'V10 Url': url, 'V10 Utilizador': txt(v.utilizador, 60), 'V10 Empresa': txt(v.empresa, 30), 'V10 Linha': v.linha === 'executive' ? 'executive' : 'professional' });
     }
     const seg = String(b.segredo || '');
-    if (seg) { if (seg.length > 300) return erro(res, 400, 'O segredo é demasiado comprido.'); await rpc('gs_segredo_mudar', { p_tipo: 'escola', p_id: req.escola, p_segredo: cifrar(seg) }); mud['Primavera Segredo'] = true; mud['Primavera Testada'] = null; }
+    if (seg) { if (seg.length > 300) return erro(res, 400, 'O segredo é demasiado comprido.'); await rpc('gs_segredo_mudar', { p_tipo: 'escola', p_id: req.escola, p_segredo: cifrar(seg) }); mud['Primavera Segredo'] = true; mud['Primavera Testada'] = null; mud['Segredo De'] = tipo; primTokens.delete(req.escola); }
   }
   await mudar('escola', req.escola, mud);
   res.json({ ok: true, config: contabOut(await obter('escola', req.escola)) });
@@ -4551,7 +4569,16 @@ app.post('/contabilidade-testar', exigeSoDireccao, rota(async (req, res) => {
   if (travao('prim-teste|' + req.escola, 10, 10)) return erro(res, 429, 'Muitos testes seguidos. Espere alguns minutos.');
   const e = await obter('escola', req.escola), c = contabOut(e);
   const seg = decifrar(await rpc('gs_segredo', { p_tipo: 'escola', p_id: req.escola }).catch(() => ''));
-  if (!seg) return erro(res, 400, c.tipo === 'jasmin' ? 'Falta guardar o Client Secret.' : 'Falta guardar a palavra-passe do utilizador do Primavera.');
+  if (c.modo === 'zumbo') {
+    if (!seg || !c.tem_segredo || !segredoServe(c)) return erro(res, 400, 'Falta guardar a chave do Zumbo Cloud.');
+    let zr, zd = null;
+    try { zr = await fetch(ZUMBO_API + '/me', { redirect: 'manual', headers: { 'Authorization': 'Bearer ' + seg, 'Accept': 'application/json' }, signal: AbortSignal.timeout(20000) }); zd = await zr.json().catch(() => null); }
+    catch (x) { return res.json({ ok: true, ligou: false, motivo: 'Não foi possível chegar ao Zumbo Cloud. Tente de novo dentro de minutos.' }); }
+    const zo = (zd && (zd.data || zd)) || {}, emp = txt(String((zo.company && (zo.company.name || zo.company.legal_name)) || zo.company_name || ''), 80);
+    if (zr.ok) await mudar('escola', req.escola, { 'Primavera Testada': new Date().toISOString(), 'Zumbo Empresa': emp });
+    return res.json({ ok: true, ligou: zr.ok, empresa: emp, motivo: zr.ok ? '' : (zr.status === 401 || zr.status === 403 ? 'O Zumbo Cloud recusou a chave. Confirme que está activa e que tem permissão de leitura e escrita.' : 'O Zumbo Cloud respondeu com o código ' + zr.status + '.'), testada: zr.ok ? new Date().toISOString() : null });
+  }
+  if (!seg || !c.tem_segredo || !segredoServe(c)) return erro(res, 400, c.tipo === 'jasmin' ? 'Falta guardar o Client Secret.' : 'Falta guardar a palavra-passe do utilizador do Primavera.');
   let url, corpo;
   if (c.tipo === 'jasmin') { url = process.env.JASMIN_TOKEN_URL || 'https://identity.primaverabss.com/connect/token'; corpo = { grant_type: 'client_credentials', scope: 'application', client_id: c.jasmin.client_id, client_secret: seg }; }
   else { const base = await urlPublico(c.v10.url); if (!base) return erro(res, 400, 'O endereço da Web API já não é válido. Guarde-o de novo.');
@@ -4604,16 +4631,18 @@ app.post('/contabilidade-exportar', exigeDireccao, rota(async (req, res) => {
 // ============================================================
 const PRIM_LOCAL = process.env.NODE_ENV === 'test' && process.env.PRIMAVERA_LOCAL === '1';   // só nos testes automáticos
 const JASMIN_API = (process.env.JASMIN_API_URL || 'https://my.jasminsoftware.com/api').replace(/\/+$/, '');
+const ZUMBO_API = (process.env.ZUMBO_API_URL || 'https://api.zumbocloud.com/functions/v1/zumbo-api/v1').replace(/\/+$/, '');
+const nomeSistema = c => c.modo === 'zumbo' ? 'Zumbo Cloud' : 'Primavera';
 const PRIM_ESPERA = PRIM_LOCAL ? 1500 : 30000;
 const PRIM_MAX = 6, primTokens = new Map(), primEmCurso = new Set();
 const primCfg = e => ({ doc: e['Primavera Doc'] || 'FR', serie: e['Primavera Serie'] || '', artigo: e['Primavera Artigo'] || '', cliente: e['Primavera Cliente'] || '', moeda: e['Primavera Moeda'] || 'MZN', empresa: e['Jasmin Empresa'] || '' });
-const primPronta = (c, p) => !!(p.serie && p.artigo && (c.tipo !== 'jasmin' || p.empresa));
+const primPronta = (c, p) => c.modo === 'zumbo' ? true : !!(p.serie && p.artigo && (c.tipo !== 'jasmin' || p.empresa));
 class PrimErro extends Error { constructor(msg, tipo) { super(msg); this.tipo = tipo || 'erro'; } }
 async function primBase(c) { if (c.tipo === 'jasmin') return JASMIN_API + '/' + encodeURIComponent(c.jasmin.conta) + '/' + encodeURIComponent(c.jasmin.subscricao);
   const b = PRIM_LOCAL ? String(c.v10.url || '').replace(/\/+$/, '') : await urlPublico(c.v10.url); if (!b) throw new PrimErro('O endereço da Web API do Primavera já não é válido.', 'config'); return b + '/WebApi'; }
 async function primToken(escolaId, c, novo) {
   const g = primTokens.get(escolaId); if (!novo && g && g.exp > Date.now()) return g.t;
-  const seg = decifrar(await rpc('gs_segredo', { p_tipo: 'escola', p_id: escolaId }).catch(() => ''));
+  const seg = segredoServe(c) ? decifrar(await rpc('gs_segredo', { p_tipo: 'escola', p_id: escolaId }).catch(() => '')) : '';
   if (!seg) throw new PrimErro('Falta o segredo de acesso ao Primavera.', 'config');
   let url, corpo;
   if (c.tipo === 'jasmin') { url = process.env.JASMIN_TOKEN_URL || 'https://identity.primaverabss.com/connect/token'; corpo = { grant_type: 'client_credentials', scope: 'application', client_id: c.jasmin.client_id, client_secret: seg }; }
@@ -4680,6 +4709,32 @@ async function primDocumento(escolaId, c, p, cliente, est, linhas, pag) {
   const num = o.NumDoc || o.numDoc || o.Numdoc, id = o.ID || o.Id || o.id || (typeof d === 'string' ? d.replace(/"/g, '') : '');
   return { id: txt(String(id || ''), 80), numero: txt(num ? p.doc + ' ' + p.serie + '/' + num : String(id || 'criado'), 60) };
 }
+// Zumbo Cloud: uma «venda a dinheiro» por pagamento. O external_ref torna o pedido repetível sem duplicar documentos.
+const ZUMBO_MET = { balcao: 'cash', mpesa: 'mpesa', emola: 'emola', cartao: 'card', banco: 'transfer' };
+async function zumboEmitir(escolaId, c, est, enc, linhas, pag) {
+  const chave = segredoServe(c) ? decifrar(await rpc('gs_segredo', { p_tipo: 'escola', p_id: escolaId }).catch(() => '')) : '';
+  if (!chave) throw new PrimErro('Falta a chave do Zumbo Cloud.', 'config');
+  const iva = Number(c.zumbo.iva || 0), semIva = v => iva > 0 ? Math.round(v / (1 + iva / 100) * 100) / 100 : v;   // o total do documento tem de ser o valor pago
+  const tel = soDigitos((enc && enc['Telefone']) || est['Telefone'] || ''), email = c.zumbo.email && enc && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(enc['Email'] || '') ? enc['Email'] : '';
+  const cliente = { name: txt(est['Nome'] || (enc && enc['Nome']) || 'Estudante', 80), country_code: 'MZ' };
+  if (est['Zumbo Cliente']) cliente.id = est['Zumbo Cliente'];
+  if (tel.length === 9) cliente.phone = '+258' + tel;
+  if (email) cliente.email = email;
+  const corpo = { external_ref: 'GS-' + pag._id, external_system: 'gescolar', customer: cliente, payment_method: ZUMBO_MET[pag['Metodo']] || 'other', currency: 'MZN', send_email: !!email,
+    notes: txt('Gescolar ' + (pag['Documento'] || '') + (est['Numero'] ? ' · estudante n.º ' + est['Numero'] : ''), 120),
+    lines: linhas.map(l => ({ title: l.descricao, description: l.descricao, quantity: 1, unit_price: semIva(l.valor), vat_rate: iva })) };
+  if (est['Zumbo Cliente']) corpo.customer_id = est['Zumbo Cliente'];
+  const refp = pag['Transacao'] && pag['Transacao'] !== 'numerario' ? pag['Transacao'] : (pag['Referencia'] || ''); if (refp) corpo.payment_reference = txt(refp, 60);
+  let r, texto;
+  try { r = await fetch(ZUMBO_API + '/cash-sales', { method: 'POST', redirect: 'manual', headers: { 'Authorization': 'Bearer ' + chave, 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(corpo), signal: AbortSignal.timeout(PRIM_ESPERA) }); texto = await r.text(); }
+  catch (x) { throw new PrimErro('O Zumbo Cloud não respondeu a tempo. O Gescolar tenta de novo sozinho.', 'rede'); }
+  let d = null; try { d = JSON.parse(texto); } catch (x) { d = null; }
+  if (!r.ok) throw new PrimErro(r.status === 401 || r.status === 403 ? 'O Zumbo Cloud recusou a chave (revogada ou sem permissão de escrita).' : 'O Zumbo Cloud não aceitou o documento: ' + txt(String((d && (d.message || d.error)) || texto || ('código ' + r.status)), 200), r.status === 401 || r.status === 403 ? 'config' : (r.status === 429 || r.status >= 500 ? 'rede' : 'recusa'));
+  const o = (d && d.data) || d || {};
+  if (!o.document_number && !o.id) throw new PrimErro('O Zumbo Cloud respondeu sem número de documento.', 'rede');
+  if (o.customer_id && est._id && est['Zumbo Cliente'] !== o.customer_id) await mudar('estudante', est._id, { 'Zumbo Cliente': String(o.customer_id).slice(0, 80) }).catch(() => {});
+  return { id: txt(String(o.id || ''), 80), numero: txt(String(o.document_number || o.id), 60) };
+}
 async function primEmitir(pagId, manual) {
   if (primEmCurso.has(pagId)) return null; primEmCurso.add(pagId);
   try {
@@ -4694,9 +4749,10 @@ async function primEmitir(pagId, manual) {
       const props = (await Promise.all((pag['Propinas'] || []).map(id => obter('propina', id).catch(() => null)))).filter(Boolean);
       const linhas = props.length ? props.map(l => ({ descricao: txt(l['Descricao'] || 'Propina', 80), valor: Number(l['Total'] || (Number(l['Valor'] || 0) + Number(l['Multa'] || 0))) })) : [{ descricao: 'Pagamento', valor: Number(pag['Valor'] || 0) }];
       if (!linhas.some(l => l.valor > 0)) throw new PrimErro('O pagamento não tem valor para facturar.', 'recusa');
-      const cliente = await primCliente(pag['Escola'], c, p, est);
-      const doc = await primDocumento(pag['Escola'], c, p, cliente, est, linhas.filter(l => l.valor > 0), pag);
-      await mudar('pagamento', pagId, { 'Prim Estado': 'emitida', 'Prim Numero': doc.numero, 'Prim Id': doc.id, 'Prim Erro': '', 'Prim Tentativas': tent, 'Prim Em': new Date().toISOString() });
+      let doc;
+      if (c.modo === 'zumbo') { const enc = (pag['Encarregado'] || est['Encarregado']) ? await obter('encarregado', pag['Encarregado'] || est['Encarregado']).catch(() => null) : null; doc = await zumboEmitir(pag['Escola'], c, est, enc, linhas.filter(l => l.valor > 0), pag); }
+      else { const cliente = await primCliente(pag['Escola'], c, p, est); doc = await primDocumento(pag['Escola'], c, p, cliente, est, linhas.filter(l => l.valor > 0), pag); }
+      await mudar('pagamento', pagId, { 'Prim Estado': 'emitida', 'Prim Numero': doc.numero, 'Prim Id': doc.id, 'Prim Sistema': nomeSistema(c), 'Prim Erro': '', 'Prim Tentativas': tent, 'Prim Em': new Date().toISOString() });
     } catch (x) {
       const tipo = x instanceof PrimErro ? x.tipo : 'erro';
       if (!(x instanceof PrimErro)) console.error('[primavera] ' + pagId + ': ' + String(x.message).slice(0, 160));
@@ -4717,10 +4773,10 @@ async function primFila() {
   for (const p of pend) { if (Date.now() - Date.parse(p['Prim Em'] || 0) < 4 * 60e3) continue; await primEmitir(p._id).catch(() => {}); }
 }
 setInterval(() => { primFila().catch(e => console.error('[primavera] fila', e.message)); }, 5 * 60e3).unref();
-const primOut = p => ({ id: p._id, documento: p['Documento'] || '', valor: Number(p['Valor'] || 0), pago_em: p['Pago Em'] || null, estado: p['Prim Estado'], numero: p['Prim Numero'] || '', erro: p['Prim Erro'] || '', tentativas: Number(p['Prim Tentativas'] || 0), em: p['Prim Em'] || null });
+const primOut = p => ({ sistema: p['Prim Sistema'] || '', id: p._id, documento: p['Documento'] || '', valor: Number(p['Valor'] || 0), pago_em: p['Pago Em'] || null, estado: p['Prim Estado'], numero: p['Prim Numero'] || '', erro: p['Prim Erro'] || '', tentativas: Number(p['Prim Tentativas'] || 0), em: p['Prim Em'] || null });
 app.post('/contabilidade-emissao', exigeSoDireccao, rota(async (req, res) => {
   const b = req.body || {}, e = await obter('escola', req.escola), c = contabOut(e), mud = {};
-  if (b.doc !== undefined) {
+  if (b.doc !== undefined && c.modo !== 'zumbo') {
     const doc = txt(b.doc, 6).toUpperCase(), serie = txt(b.serie, 12), artigo = txt(b.artigo, 48), cliente = txt(b.cliente, 20), moeda = txt(b.moeda, 5).toUpperCase() || 'MZN', empresa = txt(b.empresa, 40);
     if (!/^[A-Z0-9]{1,6}$/.test(doc)) return erro(res, 400, 'Escreva o tipo de documento como está no Primavera (por exemplo FR ou FA).');
     if (!/^[\w.-]{1,12}$/.test(serie)) return erro(res, 400, 'Escreva a série do documento como está no Primavera (por exemplo 2026 ou A).');
@@ -4733,8 +4789,8 @@ app.post('/contabilidade-emissao', exigeSoDireccao, rota(async (req, res) => {
   if (b.activa !== undefined) {
     if (b.activa === true) {
       const p = primCfg(Object.assign({}, e, mud));
-      if (c.modo !== 'primavera') return erro(res, 400, 'Escolha primeiro «Primavera» como quem emite os documentos.');
-      if (!c.testada) return erro(res, 400, 'Teste primeiro a ligação ao Primavera. A emissão só se liga depois de um teste com sucesso.');
+      if (c.modo === 'gescolar') return erro(res, 400, 'Escolha primeiro «Primavera» ou «Zumbo Cloud» como quem emite os documentos.');
+      if (!c.testada) return erro(res, 400, 'Teste primeiro a ligação ao ' + nomeSistema(c) + '. A emissão só se liga depois de um teste com sucesso.');
       if (!primPronta(c, p)) return erro(res, 400, 'Preencha a série e o artigo antes de ligar a emissão.');
     }
     mud['Primavera Emissao'] = b.activa === true;
@@ -4755,7 +4811,7 @@ app.post('/contabilidade-reemitir', exigeSoDireccao, rota(async (req, res) => {
   const b = req.body || {}, p = await daMinhaEscola('pagamento', String(b.id || ''), req.escola);
   if (p['Estado'] !== 'pago') return erro(res, 409, 'Este pagamento ainda não está confirmado.');
   if (p['Prim Estado'] === 'emitida') return res.json({ ok: true, pagamento: primOut(p) });
-  if (!contabOut(await obter('escola', req.escola)).emissao_activa) return erro(res, 400, 'A emissão pelo Primavera está desligada.');
+  if (!contabOut(await obter('escola', req.escola)).emissao_activa) return erro(res, 400, 'A emissão está desligada.');
   if (p['Prim Estado'] === 'verificar' && b.confirmo !== true) return erro(res, 409, 'Confirme primeiro no Primavera que não existe um documento com a referência ' + (p['Documento'] || '') + '. Só depois volte a enviar.');
   if (b.marcar_numero) { await mudar('pagamento', p._id, { 'Prim Estado': 'emitida', 'Prim Numero': txt(b.marcar_numero, 60), 'Prim Erro': '' }); return res.json({ ok: true, pagamento: primOut(await obter('pagamento', p._id)) }); }
   const r = await primEmitir(p._id, true);
