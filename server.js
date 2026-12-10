@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.13.0';
+const VERSAO = 'gescolar-proxy 6.14.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -2151,6 +2151,7 @@ async function aplicarPago(pag, extra) {
     await mudar('propina', pid, { 'Estado': 'paga', 'Pago Em': agora, 'Pagamento': pag._id, 'Multa': c.multa, 'Total': c.total }).catch(e => console.error('[pago] propina ' + pid + ': ' + e.message));
   }
   smsRecibo(Object.assign({}, pag, extra || {}), documento);   // não espera: o SMS nunca atrasa o pagamento
+  primEnfileirar(pag._id, pag['Escola']);   // v6.14: segue para o Primavera da escola, se a emissão estiver ligada (não espera)
   return documento;
 }
 async function proximoDocumento(escola) {
@@ -2291,7 +2292,7 @@ async function dadosRecibo(pag) {
   }).sort((a, b) => String(a.vencimento || '').localeCompare(String(b.vencimento || '')));
   const recebido = pag['Recebido Por'] ? await obter('user', pag['Recebido Por']).catch(() => null) : null;
   return {
-    escola: escola ? escolaFactura(escola) : { nome: '' }, interno: true,
+    escola: escola ? escolaFactura(escola) : { nome: '' }, interno: true, primavera: pag['Prim Estado'] ? { estado: pag['Prim Estado'], numero: pag['Prim Estado'] === 'emitida' ? (pag['Prim Numero'] || '') : '' } : null,
     id: pag._id, documento: pag['Documento'] || '', data: pag['Pago Em'] || pag['Created Date'] || null,
     metodo: pag['Metodo'] || '', referencia: pag['Referencia'] || '', transacao: pag['Transacao'] || '', telefone: pag['Telefone'] || '',
     valor: Number(pag['Valor'] || 0), multa: Number(pag['Multa Incluida'] || 0),
@@ -4511,7 +4512,7 @@ const contabOut = e => ({ modo: e['Facturacao Modo'] === 'primavera' ? 'primaver
   jasmin: { conta: e['Jasmin Conta'] || '', subscricao: e['Jasmin Subscricao'] || '', client_id: e['Jasmin Client Id'] || '' },
   v10: { url: e['V10 Url'] || '', utilizador: e['V10 Utilizador'] || '', empresa: e['V10 Empresa'] || '', linha: e['V10 Linha'] === 'executive' ? 'executive' : 'professional' },
   tem_segredo: e['Primavera Segredo'] === true, testada: e['Primavera Testada'] || null, emissao_activa: e['Primavera Emissao'] === true && e['Facturacao Modo'] === 'primavera' });
-app.post('/contabilidade', exigeDireccao, rota(async (req, res) => { res.json({ ok: true, config: contabOut(await obter('escola', req.escola)) }); }));
+app.post('/contabilidade', exigeDireccao, rota(async (req, res) => { const e = await obter('escola', req.escola); res.json({ ok: true, config: contabOut(e), emissao: primCfg(e) }); }));
 // só aceitamos endereços públicos para o V10: nunca a rede interna do servidor do Gescolar
 async function urlPublico(u) {
   let x; try { x = new URL(String(u || '')); } catch (e) { return null; }
@@ -4589,6 +4590,177 @@ app.post('/contabilidade-exportar', exigeDireccao, rota(async (req, res) => {
   const esc = await obter('escola', req.escola);
   res.json({ ok: true, de, ate, escola: { nome: esc['Nome'] || '', nuit: esc['NUIT'] || '' }, clientes: [...clientes.values()], documentos: docs, entradas,
     totais: { documentos: docs.reduce((a, x) => a + x.total, 0), entradas: entradas.reduce((a, x) => a + x.valor, 0), pagamentos: new Set(docs.map(x => x.documento)).size } });
+}));
+
+// ============================================================
+//  v6.14 · EMISSÃO NO PRIMAVERA
+//  Quando a escola liga a emissão, cada pagamento confirmado segue para o Primavera dela:
+//  o Gescolar garante o cliente, cria o documento de venda e guarda o número que o Primavera devolver.
+//  Se o Primavera estiver em baixo, o pagamento fica na fila e tenta-se de novo sozinho.
+//  Escola (novos): Primavera Doc · Primavera Serie · Primavera Artigo · Primavera Cliente · Primavera Moeda · Jasmin Empresa
+//  Pagamento (novos): Prim Estado (pendente|emitida|erro|verificar) · Prim Numero · Prim Id · Prim Erro · Prim Tentativas · Prim Em
+//  «verificar»: o pedido saiu mas a resposta não chegou. Não se repete sozinho, para nunca criar dois documentos.
+//  Os caminhos da Web API seguem a documentação pública da Cegid; confirmam-se com o primeiro Primavera real ligado.
+// ============================================================
+const PRIM_LOCAL = process.env.NODE_ENV === 'test' && process.env.PRIMAVERA_LOCAL === '1';   // só nos testes automáticos
+const JASMIN_API = (process.env.JASMIN_API_URL || 'https://my.jasminsoftware.com/api').replace(/\/+$/, '');
+const PRIM_ESPERA = PRIM_LOCAL ? 1500 : 30000;
+const PRIM_MAX = 6, primTokens = new Map(), primEmCurso = new Set();
+const primCfg = e => ({ doc: e['Primavera Doc'] || 'FR', serie: e['Primavera Serie'] || '', artigo: e['Primavera Artigo'] || '', cliente: e['Primavera Cliente'] || '', moeda: e['Primavera Moeda'] || 'MZN', empresa: e['Jasmin Empresa'] || '' });
+const primPronta = (c, p) => !!(p.serie && p.artigo && (c.tipo !== 'jasmin' || p.empresa));
+class PrimErro extends Error { constructor(msg, tipo) { super(msg); this.tipo = tipo || 'erro'; } }
+async function primBase(c) { if (c.tipo === 'jasmin') return JASMIN_API + '/' + encodeURIComponent(c.jasmin.conta) + '/' + encodeURIComponent(c.jasmin.subscricao);
+  const b = PRIM_LOCAL ? String(c.v10.url || '').replace(/\/+$/, '') : await urlPublico(c.v10.url); if (!b) throw new PrimErro('O endereço da Web API do Primavera já não é válido.', 'config'); return b + '/WebApi'; }
+async function primToken(escolaId, c, novo) {
+  const g = primTokens.get(escolaId); if (!novo && g && g.exp > Date.now()) return g.t;
+  const seg = decifrar(await rpc('gs_segredo', { p_tipo: 'escola', p_id: escolaId }).catch(() => ''));
+  if (!seg) throw new PrimErro('Falta o segredo de acesso ao Primavera.', 'config');
+  let url, corpo;
+  if (c.tipo === 'jasmin') { url = process.env.JASMIN_TOKEN_URL || 'https://identity.primaverabss.com/connect/token'; corpo = { grant_type: 'client_credentials', scope: 'application', client_id: c.jasmin.client_id, client_secret: seg }; }
+  else { url = (await primBase(c)) + '/token'; corpo = { username: c.v10.utilizador, password: seg, company: c.v10.empresa, instance: 'Default', line: c.v10.linha, grant_type: 'password' }; }
+  let r, d;
+  try { r = await fetch(url, { method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' }, body: new URLSearchParams(corpo).toString(), signal: AbortSignal.timeout(20000) }); d = await r.json().catch(() => null); }
+  catch (x) { throw new PrimErro('Não foi possível chegar ao Primavera.', 'rede'); }
+  if (!r.ok || !d || !d.access_token) throw new PrimErro(r.status === 400 || r.status === 401 ? 'O Primavera recusou os dados de acesso.' : 'O Primavera respondeu com o código ' + r.status + ' ao pedir acesso.', r.status >= 500 ? 'rede' : 'config');
+  primTokens.set(escolaId, { t: d.access_token, exp: Date.now() + Math.max(60, Math.min(Number(d.expires_in) || 600, 3600) - 60) * 1000 });
+  return d.access_token;
+}
+// um pedido ao Primavera. «escreve» marca os pedidos que criam coisas: se a resposta se perder, não se repete sozinho.
+async function primPedir(escolaId, c, metodo, caminho, corpo, escreve) {
+  const base = await primBase(c);
+  for (let volta = 0; volta < 2; volta++) {
+    const t = await primToken(escolaId, c, volta > 0);
+    let r, texto;
+    try { r = await fetch(base + caminho, { method: metodo, redirect: 'manual', headers: Object.assign({ 'Authorization': 'Bearer ' + t, 'Accept': 'application/json' }, corpo ? { 'Content-Type': 'application/json' } : {}), body: corpo ? JSON.stringify(corpo) : undefined, signal: AbortSignal.timeout(PRIM_ESPERA) }); texto = await r.text(); }
+    catch (x) { throw new PrimErro(escreve ? 'O pedido saiu mas o Primavera não respondeu a tempo.' : 'Não foi possível chegar ao Primavera.', escreve ? 'verificar' : 'rede'); }
+    if (r.status === 401 && volta === 0) { primTokens.delete(escolaId); continue; }
+    let d = null; try { d = JSON.parse(texto); } catch (x) { d = texto; }
+    return { status: r.status, ok: r.ok, d, texto: String(texto || '').slice(0, 300) };
+  }
+  throw new PrimErro('O Primavera recusou o acesso.', 'config');
+}
+const primMsg = r => { const d = r.d; const m = d && typeof d === 'object' ? (d.Message || d.message || d.ExceptionMessage || d.error_description || d.error || (Array.isArray(d) && d[0] && (d[0].message || d[0].Message))) : d; return txt(String(m || r.texto || ('código ' + r.status)), 220); };
+const primFalha = (r, oque) => new PrimErro('O Primavera não aceitou ' + oque + ': ' + primMsg(r), r.status >= 500 ? 'rede' : 'recusa');
+const primCodigo = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+async function primCliente(escolaId, c, p, est) {
+  if (p.cliente) return p.cliente;
+  const cod = ('GS' + primCodigo(est['Numero'] || String(est._id || '').slice(-8))).slice(0, 12), nome = txt(est['Nome'] || 'Estudante', 50);
+  if (cod.length < 3) throw new PrimErro('O estudante não tem número para servir de código de cliente.', 'recusa');
+  if (c.tipo === 'jasmin') {
+    const r = await primPedir(escolaId, c, 'GET', '/salesCore/customerParties/' + encodeURIComponent(cod));
+    if (r.ok) return cod;
+    if (r.status !== 404) throw primFalha(r, 'a consulta do cliente');
+    const n = await primPedir(escolaId, c, 'POST', '/salesCore/customerParties', { partyKey: cod, name: nome, country: 'MZ', currency: p.moeda }, true);
+    if (!n.ok && n.status !== 409) throw primFalha(n, 'o cliente ' + cod);
+    return cod;
+  }
+  const r = await primPedir(escolaId, c, 'GET', '/Base/Clientes/Existe/' + encodeURIComponent(cod));
+  if (!r.ok) throw primFalha(r, 'a consulta do cliente');
+  if (r.d === true || String(r.d).toLowerCase() === 'true') return cod;
+  const n = await primPedir(escolaId, c, 'POST', '/Base/Clientes/Actualiza', { Cliente: cod, Nome: nome, Moeda: p.moeda, Pais: 'MZ' }, true);
+  if (!n.ok) throw primFalha(n, 'o cliente ' + cod);
+  return cod;
+}
+// devolve { id, numero } do documento criado
+async function primDocumento(escolaId, c, p, cliente, est, linhas, pag) {
+  const data = new Date(new Date(pag['Pago Em'] || Date.now()).getTime() + 2 * 3600e3).toISOString().slice(0, 10), ref = txt(pag['Documento'] || '', 20);
+  if (c.tipo === 'jasmin') {
+    const r = await primPedir(escolaId, c, 'POST', '/billing/invoices', { documentType: p.doc, serie: p.serie, company: p.empresa, documentDate: data + 'T00:00:00', postingDate: data + 'T00:00:00', buyerCustomerParty: cliente, buyerCustomerPartyName: txt(est['Nome'] || '', 50), currency: p.moeda, note: 'Gescolar ' + ref,
+      documentLines: linhas.map(l => ({ salesItem: p.artigo, description: l.descricao, quantity: 1, unitPrice: { amount: l.valor } })) }, true);
+    if (!r.ok) throw primFalha(r, 'o documento');
+    const id = typeof r.d === 'string' ? r.d.replace(/"/g, '') : (r.d && (r.d.id || r.d.Id)) || '';
+    let numero = '';
+    if (id) { const g = await primPedir(escolaId, c, 'GET', '/billing/invoices/' + encodeURIComponent(id)).catch(() => null); if (g && g.ok && g.d && typeof g.d === 'object') numero = g.d.naturalKey || [g.d.documentType, g.d.serie, g.d.seriesNumber].filter(x => x != null && x !== '').join('.') || ''; }
+    return { id: txt(id, 80), numero: txt(numero || id, 60) };
+  }
+  const r = await primPedir(escolaId, c, 'POST', '/Vendas/Docs/CreateDocument/', { Tipodoc: p.doc, Serie: p.serie, Entidade: cliente, TipoEntidade: 'C', DataDoc: data, Referencia: ref,
+    Linhas: linhas.map(l => ({ Artigo: p.artigo, Descricao: l.descricao, Quantidade: 1, PrecUnit: l.valor })) }, true);
+  if (!r.ok) throw primFalha(r, 'o documento');
+  const d = r.d, o = d && typeof d === 'object' ? d : {};
+  const num = o.NumDoc || o.numDoc || o.Numdoc, id = o.ID || o.Id || o.id || (typeof d === 'string' ? d.replace(/"/g, '') : '');
+  return { id: txt(String(id || ''), 80), numero: txt(num ? p.doc + ' ' + p.serie + '/' + num : String(id || 'criado'), 60) };
+}
+async function primEmitir(pagId, manual) {
+  if (primEmCurso.has(pagId)) return null; primEmCurso.add(pagId);
+  try {
+    const pag = await obter('pagamento', pagId); if (pag['Estado'] !== 'pago' || pag['Prim Estado'] === 'emitida') return pag;
+    if (pag['Prim Estado'] === 'verificar' && !manual) return pag;
+    const e = await obter('escola', pag['Escola']), c = contabOut(e), p = primCfg(e);
+    if (!c.emissao_activa) return pag;
+    const tent = Number(pag['Prim Tentativas'] || 0) + 1;
+    try {
+      if (!primPronta(c, p)) throw new PrimErro('Falta a série, o artigo' + (c.tipo === 'jasmin' ? ' ou a empresa' : '') + ' na página Contabilidade e Primavera.', 'config');
+      const est = pag['Estudante'] ? await obter('estudante', pag['Estudante']).catch(() => ({})) : {};
+      const props = (await Promise.all((pag['Propinas'] || []).map(id => obter('propina', id).catch(() => null)))).filter(Boolean);
+      const linhas = props.length ? props.map(l => ({ descricao: txt(l['Descricao'] || 'Propina', 80), valor: Number(l['Total'] || (Number(l['Valor'] || 0) + Number(l['Multa'] || 0))) })) : [{ descricao: 'Pagamento', valor: Number(pag['Valor'] || 0) }];
+      if (!linhas.some(l => l.valor > 0)) throw new PrimErro('O pagamento não tem valor para facturar.', 'recusa');
+      const cliente = await primCliente(pag['Escola'], c, p, est);
+      const doc = await primDocumento(pag['Escola'], c, p, cliente, est, linhas.filter(l => l.valor > 0), pag);
+      await mudar('pagamento', pagId, { 'Prim Estado': 'emitida', 'Prim Numero': doc.numero, 'Prim Id': doc.id, 'Prim Erro': '', 'Prim Tentativas': tent, 'Prim Em': new Date().toISOString() });
+    } catch (x) {
+      const tipo = x instanceof PrimErro ? x.tipo : 'erro';
+      if (!(x instanceof PrimErro)) console.error('[primavera] ' + pagId + ': ' + String(x.message).slice(0, 160));
+      // rede → volta a tentar sozinho; recusa/config → espera que alguém corrija; verificar → confirmar no Primavera primeiro
+      await mudar('pagamento', pagId, { 'Prim Estado': tipo === 'verificar' ? 'verificar' : (tipo === 'rede' && tent < PRIM_MAX ? 'pendente' : 'erro'), 'Prim Erro': txt(x instanceof PrimErro ? x.message : 'Erro inesperado ao emitir.', 260), 'Prim Tentativas': tent, 'Prim Em': new Date().toISOString() }).catch(() => {});
+    }
+    return await obter('pagamento', pagId);
+  } finally { primEmCurso.delete(pagId); }
+}
+// chamado quando um pagamento fica pago: marca-o para o Primavera e tenta logo, sem atrasar o pagamento
+async function primEnfileirar(pagId, escolaId) {
+  try { const e = await obter('escola', escolaId); if (!contabOut(e).emissao_activa) return;
+    await mudar('pagamento', pagId, { 'Prim Estado': 'pendente', 'Prim Tentativas': 0, 'Prim Erro': '' }); await primEmitir(pagId); }
+  catch (x) { console.error('[primavera] fila ' + pagId + ': ' + String(x.message).slice(0, 160)); }
+}
+async function primFila() {
+  const pend = await procurarTodos('pagamento', [{ key: 'Prim Estado', constraint_type: 'equals', value: 'pendente' }], 200).catch(() => []);
+  for (const p of pend) { if (Date.now() - Date.parse(p['Prim Em'] || 0) < 4 * 60e3) continue; await primEmitir(p._id).catch(() => {}); }
+}
+setInterval(() => { primFila().catch(e => console.error('[primavera] fila', e.message)); }, 5 * 60e3).unref();
+const primOut = p => ({ id: p._id, documento: p['Documento'] || '', valor: Number(p['Valor'] || 0), pago_em: p['Pago Em'] || null, estado: p['Prim Estado'], numero: p['Prim Numero'] || '', erro: p['Prim Erro'] || '', tentativas: Number(p['Prim Tentativas'] || 0), em: p['Prim Em'] || null });
+app.post('/contabilidade-emissao', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, e = await obter('escola', req.escola), c = contabOut(e), mud = {};
+  if (b.doc !== undefined) {
+    const doc = txt(b.doc, 6).toUpperCase(), serie = txt(b.serie, 12), artigo = txt(b.artigo, 48), cliente = txt(b.cliente, 20), moeda = txt(b.moeda, 5).toUpperCase() || 'MZN', empresa = txt(b.empresa, 40);
+    if (!/^[A-Z0-9]{1,6}$/.test(doc)) return erro(res, 400, 'Escreva o tipo de documento como está no Primavera (por exemplo FR ou FA).');
+    if (!/^[\w.-]{1,12}$/.test(serie)) return erro(res, 400, 'Escreva a série do documento como está no Primavera (por exemplo 2026 ou A).');
+    if (!/^[\w.\- ]{1,48}$/.test(artigo)) return erro(res, 400, 'Escreva o código do artigo que o Primavera usa para as propinas.');
+    if (cliente && !/^[\w.-]{1,20}$/.test(cliente)) return erro(res, 400, 'O código do cliente único só pode ter letras e números.');
+    if (!/^[A-Z]{2,5}$/.test(moeda)) return erro(res, 400, 'Escreva a moeda como está no Primavera (por exemplo MZN ou MT).');
+    if (c.tipo === 'jasmin' && !/^[\w.-]{1,40}$/.test(empresa)) return erro(res, 400, 'Escreva a chave da empresa no Jasmin.');
+    Object.assign(mud, { 'Primavera Doc': doc, 'Primavera Serie': serie, 'Primavera Artigo': artigo, 'Primavera Cliente': cliente, 'Primavera Moeda': moeda, 'Jasmin Empresa': empresa });
+  }
+  if (b.activa !== undefined) {
+    if (b.activa === true) {
+      const p = primCfg(Object.assign({}, e, mud));
+      if (c.modo !== 'primavera') return erro(res, 400, 'Escolha primeiro «Primavera» como quem emite os documentos.');
+      if (!c.testada) return erro(res, 400, 'Teste primeiro a ligação ao Primavera. A emissão só se liga depois de um teste com sucesso.');
+      if (!primPronta(c, p)) return erro(res, 400, 'Preencha a série e o artigo antes de ligar a emissão.');
+    }
+    mud['Primavera Emissao'] = b.activa === true;
+  }
+  if (Object.keys(mud).length) await mudar('escola', req.escola, mud);
+  const n = await obter('escola', req.escola);
+  res.json({ ok: true, config: contabOut(n), emissao: primCfg(n) });
+}));
+app.post('/contabilidade-fila', exigeDireccao, rota(async (req, res) => {
+  const e = await obter('escola', req.escola);
+  const todos = (await procurarTodos('pagamento', daEscola(req.escola).concat([{ key: 'Prim Estado', constraint_type: 'is_not_empty' }]), 5000)).sort((a, c) => String(c['Pago Em'] || '').localeCompare(String(a['Pago Em'] || '')));
+  const conta = k => todos.filter(p => p['Prim Estado'] === k).length;
+  res.json({ ok: true, config: contabOut(e), emissao: primCfg(e), totais: { emitida: conta('emitida'), pendente: conta('pendente'), erro: conta('erro'), verificar: conta('verificar') },
+    lista: todos.filter(p => p['Prim Estado'] !== 'emitida').slice(0, 60).concat(todos.filter(p => p['Prim Estado'] === 'emitida').slice(0, 20)).map(primOut) });
+}));
+app.post('/contabilidade-reemitir', exigeSoDireccao, rota(async (req, res) => {
+  if (travao('prim-re|' + req.escola, 60, 10)) return erro(res, 429, 'Muitas tentativas seguidas. Espere alguns minutos.');
+  const b = req.body || {}, p = await daMinhaEscola('pagamento', String(b.id || ''), req.escola);
+  if (p['Estado'] !== 'pago') return erro(res, 409, 'Este pagamento ainda não está confirmado.');
+  if (p['Prim Estado'] === 'emitida') return res.json({ ok: true, pagamento: primOut(p) });
+  if (!contabOut(await obter('escola', req.escola)).emissao_activa) return erro(res, 400, 'A emissão pelo Primavera está desligada.');
+  if (p['Prim Estado'] === 'verificar' && b.confirmo !== true) return erro(res, 409, 'Confirme primeiro no Primavera que não existe um documento com a referência ' + (p['Documento'] || '') + '. Só depois volte a enviar.');
+  if (b.marcar_numero) { await mudar('pagamento', p._id, { 'Prim Estado': 'emitida', 'Prim Numero': txt(b.marcar_numero, 60), 'Prim Erro': '' }); return res.json({ ok: true, pagamento: primOut(await obter('pagamento', p._id)) }); }
+  const r = await primEmitir(p._id, true);
+  if (!r) return erro(res, 409, 'Este pagamento já está a ser enviado. Espere um momento.');
+  res.json({ ok: true, pagamento: primOut(r) });
 }));
 
 // ---------- v6.12 · mais de uma escola na mesma conta ----------
