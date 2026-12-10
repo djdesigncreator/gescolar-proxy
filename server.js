@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.17.0';
+const VERSAO = 'gescolar-proxy 6.18.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -4149,14 +4149,23 @@ function novaValidade(e, meses) {
   const base = fim && new Date(fim).getTime() > Date.now() ? fim : new Date().toISOString();
   return somaMeses(base, meses);
 }
+// v6.18 · plano à medida («sob consulta»): a equipa do Gescolar define, por escola, o limite de estudantes, o número de escolas e o preço por mês.
+//   Escola → Plano Limite (number; 0 = sem limite) · Plano Escolas (number) · Plano Preco (number, MT/mês). Vazios = valem os do plano.
+const numOuNulo = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);
+function planoDe(e) {
+  const nome = (e && e['Plano']) || 'Essencial', lim = numOuNulo(e && e['Plano Limite']), esc = numOuNulo(e && e['Plano Escolas']), pre = numOuNulo(e && e['Plano Preco']);
+  return { nome, limite: lim != null && lim >= 0 ? lim : (LIMITES[nome] || 0), escolas: esc != null && esc >= 1 ? esc : (MAX_ESCOLAS[nome] || 1), preco: pre != null && pre >= 0 ? pre : (PRECOS[nome] || 0),
+    medida: lim != null || esc != null || pre != null, proprio: { limite: lim, escolas: esc, preco: pre } };
+}
 const subOut = x => ({ id: x._id, plano: x['Plano'] || '', meses: Number(x['Meses'] || 0), valor: Number(x['Valor'] || 0), metodo: x['Metodo'] || '', estado: x['Estado'] || 'pendente', data: x['Pago Em'] || x['Created Date'] || null, valida_ate: x['Valida Ate'] || null, referencia: x['Referencia'] || '' });
 
 app.post('/assinatura', exigeDireccao, rota(async (req, res) => {
   const [e, subs, ests] = await Promise.all([obter('escola', req.escola), procurarTodos('subscricao', daEscola(req.escola), 300), procurarTodos('estudante', daEscola(req.escola))]);
   const plano = e['Plano'] || 'Essencial', activos = ests.filter(x => (x['Estado'] || 'activo') === 'activo').length;
   const maeA = e['Escola Mae'] ? await obter('escola', e['Escola Mae']).catch(() => null) : null;
-  res.json({ ok: true, incluida_em: maeA ? (maeA['Nome'] || 'escola principal') : '', plano, preco: PRECOS[plano] || 0, limite: LIMITES[plano] || 0, estudantes: activos, situacao: situacaoEscola(e), tolerancia: TOLERANCIA_DIAS,
-    planos: Object.keys(PRECOS).map(k => ({ nome: k, preco: PRECOS[k], limite: LIMITES[k] })), periodos: PERIODOS_ASS,
+  const pd = planoDe(maeA || e);
+  res.json({ ok: true, incluida_em: maeA ? (maeA['Nome'] || 'escola principal') : '', plano, preco: pd.preco, limite: pd.limite, escolas: pd.escolas, medida: pd.medida, estudantes: activos, situacao: situacaoEscola(e), tolerancia: TOLERANCIA_DIAS,
+    planos: Object.keys(PRECOS).map(k => k === plano && pd.medida ? { nome: k, preco: pd.preco, limite: pd.limite, escolas: pd.escolas, medida: true } : { nome: k, preco: PRECOS[k], limite: LIMITES[k], escolas: MAX_ESCOLAS[k] || 1 }), periodos: PERIODOS_ASS,
     historico: subs.map(subOut).sort((a, b) => String(b.data || '').localeCompare(String(a.data || ''))) });
 }));
 app.post('/assinatura-pagar', exigeSoDireccao, rota(async (req, res) => {
@@ -4166,14 +4175,17 @@ app.post('/assinatura-pagar', exigeSoDireccao, rota(async (req, res) => {
   const meses = [1, 3, 6, 12].includes(Number(b.meses)) ? Number(b.meses) : 1;
   const e = await obter('escola', req.escola);
   if (e['Escola Mae']) { const m = await obter('escola', e['Escola Mae']).catch(() => null); return erro(res, 400, 'A assinatura desta escola está incluída na de ' + ((m && m['Nome']) || 'escola principal') + '. Pague a partir dessa escola.'); }
-  const plano = PRECOS[b.plano] !== undefined && b.plano !== 'Rede' ? b.plano : (e['Plano'] || 'Essencial');
+  const actual = e['Plano'] || 'Essencial', pdA = planoDe(e);
+  // o plano à medida vale para o plano que a escola tem agora; se escolher outro plano, valem os valores normais desse plano
+  const plano = PRECOS[b.plano] !== undefined && (b.plano !== 'Rede' || (actual === 'Rede' && pdA.medida)) ? b.plano : actual;
+  const pd = plano === actual && pdA.medida ? pdA : { nome: plano, limite: LIMITES[plano] || 0, escolas: MAX_ESCOLAS[plano] || 1, preco: PRECOS[plano] || 0, medida: false };
   const filhas = (await procurar('escola', [{ key: 'Escola Mae', constraint_type: 'equals', value: e._id }], 20).catch(() => [])).length;
-  if (filhas + 1 > (MAX_ESCOLAS[plano] || 1)) return erro(res, 400, 'Esta conta gere ' + (filhas + 1) + ' escolas. O plano ' + plano + ' permite ' + (MAX_ESCOLAS[plano] || 1) + '. Escolha o plano Pro (2 escolas) ou fale connosco para o plano Rede.');
-  if (plano === 'Rede' || !PRECOS[plano]) return erro(res, 400, 'O plano Rede é combinado com a equipa do Gescolar. Fale connosco.');
+  if (filhas + 1 > pd.escolas) return erro(res, 400, 'Esta conta gere ' + (filhas + 1) + ' escolas. O plano ' + plano + ' permite ' + pd.escolas + '. Escolha o plano Pro (2 escolas) ou fale connosco para o plano Rede.');
+  if (!pd.preco) return erro(res, 400, plano === 'Rede' ? 'O plano Rede é combinado com a equipa do Gescolar. Fale connosco.' : 'Este plano ainda não tem preço definido. Fale connosco.');
   const ests = await procurarTodos('estudante', daEscola(req.escola));
   const activos = ests.filter(x => (x['Estado'] || 'activo') === 'activo').length;
-  if (LIMITES[plano] && activos > LIMITES[plano]) return erro(res, 400, 'A escola tem ' + activos + ' estudantes e o plano ' + plano + ' vai até ' + LIMITES[plano] + '. Escolha um plano maior.');
-  const valor = valorAssinatura(plano, meses), numero = soDigitos(b.numero).replace(/^258(?=\d{9}$)/, '');
+  if (pd.limite && activos > pd.limite) return erro(res, 400, 'A escola tem ' + activos + ' estudantes e o plano ' + plano + ' vai até ' + pd.limite + '. Escolha um plano maior.');
+  const valor = pd.medida ? (() => { const per = PERIODOS_ASS.find(x => x.meses === meses) || PERIODOS_ASS[0]; return limpa(pd.preco * meses * (100 - per.desconto) / 100); })() : valorAssinatura(plano, meses), numero = soDigitos(b.numero).replace(/^258(?=\d{9}$)/, '');
   if (metodo !== 'cartao') {
     if (numero.length !== 9) return erro(res, 400, 'O número tem 9 dígitos, por exemplo 84 123 4567.');
     const pre = numero.slice(0, 2);
@@ -4337,7 +4349,7 @@ app.post('/pl/resumo', exigePlataforma, rota(async (req, res) => {
     const transferido = trs.filter(t => t['Escola'] === e._id).reduce((x, t) => x + Number(t['Valor'] || 0), 0);
     const assin = subs.filter(x => x['Escola'] === e._id && x['Estado'] === 'pago');
     return { id: e._id, nome: e['Nome'] || '', subdominio: e['Subdominio'] || '', cidade: e['Cidade'] || '', provincia: e['Provincia'] || '', telefone: e['Telefone'] || '', email: e['Email'] || '', nuit: e['NUIT'] || '',
-      plano: e['Plano'] || '', situacao: situacaoEscola(e), criada: e['Created Date'] || null,
+      plano: e['Plano'] || '', medida: planoDe(e).medida, preco: planoDe(e).preco, situacao: situacaoEscola(e), criada: e['Created Date'] || null,
       estudantes: ests.filter(x => x['Escola'] === e._id && (x['Estado'] || 'activo') === 'activo').length,
       propinas_online: limpa(bruto), taxa, transferido: limpa(transferido), saldo: limpa(bruto - taxa - transferido), pagamentos: online.length + insE.length,
       saques_pedidos: pedidos.filter(t => t['Escola'] === e._id).reduce((x, t) => x + Number(t['Valor'] || 0), 0),
@@ -4354,7 +4366,7 @@ app.post('/pl/resumo', exigePlataforma, rota(async (req, res) => {
       a_expirar: lista.filter(x => ['activa', 'teste'].includes(x.situacao.estado) && x.situacao.dias != null && x.situacao.dias <= 7).length,
       expiradas: lista.filter(x => ['expirada', 'tolerancia'].includes(x.situacao.estado)).length,
       suspensas: lista.filter(x => x.situacao.estado === 'suspensa').length,
-      mensal: lista.filter(x => ['activa', 'tolerancia'].includes(x.situacao.estado)).reduce((x, e) => x + (PRECOS[e.plano] || 0), 0),
+      mensal: lista.filter(x => ['activa', 'tolerancia'].includes(x.situacao.estado)).reduce((x, e) => x + (e.preco || 0), 0),
       online_escolas: lista.filter(x => x.presenca.online > 0).length, online_pessoas: lista.reduce((x, e) => x + e.presenca.online, 0), online_min: ONLINE_MIN,
       revisao: subs.filter(x => x['Estado'] === 'revisao').length } });
 }));
@@ -4369,7 +4381,7 @@ app.post('/pl/escola', exigePlataforma, rota(async (req, res) => {
       texto: (EM[p['Estudante']] || '') + ' · ' + (p['Documento'] || ''), metodo: p['Metodo'] || '' }))
     .concat(trs.map(t => ({ tipo: 'transferencia', id: t._id, data: t['Data'] || t['Created Date'], valor: Number(t['Valor'] || 0), texto: [t['Metodo'], t['Referencia'], t['Notas']].filter(Boolean).join(' · '), feita_por: t['Feita Por'] || '' })))
     .sort((a, b) => String(b.data || '').localeCompare(String(a.data || '')));
-  res.json({ ok: true, escola: { id: e._id, nome: e['Nome'] || '', plano: e['Plano'] || '', situacao: situacaoEscola(e), valida_ate: e['Valida Ate'] || null, teste_ate: e['Teste Ate'] || null, estado: e['Estado'] || '' },
+  res.json({ ok: true, escola: { id: e._id, nome: e['Nome'] || '', plano: e['Plano'] || '', situacao: situacaoEscola(e), valida_ate: e['Valida Ate'] || null, teste_ate: e['Teste Ate'] || null, estado: e['Estado'] || '', filha: !!e['Escola Mae'], medida: planoDe(e).proprio, normais: Object.fromEntries(PLANOS.map(k => [k, { limite: LIMITES[k] || 0, escolas: MAX_ESCOLAS[k] || 1, preco: PRECOS[k] || 0 }])) },
     movimentos: movimentos.slice(0, 400), assinaturas: subs.map(subOut).sort((a, b) => String(b.data || '').localeCompare(String(a.data || ''))) });
 }));
 app.post('/pl/escola-guardar', exigePlataforma, rota(async (req, res) => {
@@ -4378,6 +4390,15 @@ app.post('/pl/escola-guardar', exigePlataforma, rota(async (req, res) => {
   if (!e) return erro(res, 404, 'Escola não encontrada.');
   const mud = {};
   if (b.plano !== undefined) { if (!PLANOS.includes(b.plano)) return erro(res, 400, 'Plano inválido.'); mud['Plano'] = b.plano; }
+  if (b.medida !== undefined) {   // v6.18: plano à medida; campo vazio = volta ao valor normal do plano
+    const m = b.medida || {}, vazio = v => v === null || v === undefined || String(v).trim() === '';
+    const lim = vazio(m.limite) ? null : Math.round(Number(m.limite)), esc = vazio(m.escolas) ? null : Math.round(Number(m.escolas)), pre = vazio(m.preco) ? null : valorMT(m.preco);
+    if (lim !== null && !(lim >= 0 && lim <= 200000)) return erro(res, 400, 'O limite de estudantes vai de 0 (sem limite) a 200 000.');
+    if (esc !== null && !(esc >= 1 && esc <= 200)) return erro(res, 400, 'O número de escolas na conta vai de 1 a 200.');
+    if (pre !== null && !(pre >= 0 && pre <= 10000000)) return erro(res, 400, 'Escreva o preço por mês em meticais (ex.: 25000).');
+    if (e['Escola Mae']) return erro(res, 400, 'Esta escola segue o plano da escola principal da conta. Configure o plano nessa escola.');
+    Object.assign(mud, { 'Plano Limite': lim, 'Plano Escolas': esc, 'Plano Preco': pre });
+  }
   if (b.estado !== undefined) { if (!['teste', 'activa', 'suspensa'].includes(b.estado)) return erro(res, 400, 'Estado inválido.'); mud['Estado'] = b.estado; }
   if (b.valida_ate !== undefined) { if (b.valida_ate && isNaN(Date.parse(b.valida_ate))) return erro(res, 400, 'Data inválida.'); if (b.valida_ate) mud['Valida Ate'] = new Date(b.valida_ate + 'T23:59:00Z').toISOString(); }
   if (b.mais_meses) mud['Valida Ate'] = novaValidade(e, Math.max(1, Math.min(24, Number(b.mais_meses) || 1)));
@@ -4917,7 +4938,7 @@ app.post('/escolas', exigeSoDireccao, rota(async (req, res) => {
   const u = await obter('user', req.sessao.u), ids = escolasDaConta(u);
   const lista = (await Promise.all(ids.map(id => obter('escola', id).catch(() => null)))).filter(Boolean);
   const mae = lista.find(x => !x['Escola Mae'] && ids[0] === x._id) || lista.find(x => !x['Escola Mae']) || lista[0];
-  const plano = (mae && mae['Plano']) || 'Essencial', max = MAX_ESCOLAS[plano] || 1;
+  const plano = (mae && mae['Plano']) || 'Essencial', max = planoDe(mae).escolas;
   res.json({ ok: true, activa: req.escola, plano, maximo: max, pode_adicionar: lista.length < max && !!mae && mae._id === (lista.find(x => !x['Escola Mae']) || {})._id,
     escolas: lista.map(x => ({ id: x._id, nome: x['Nome'] || '', subdominio: x['Subdominio'] || '', provincia: x['Provincia'] || '', niveis: (x['Niveis'] || []).map(n => CODIGO_NIVEL[n] || n), principal: !x['Escola Mae'] })) });
 }));
@@ -4931,8 +4952,8 @@ app.post('/escola-adicionar', exigeSoDireccao, rota(async (req, res) => {
   const b = req.body || {}, u = await obter('user', req.sessao.u), ids = escolasDaConta(u);
   const actual = await obter('escola', req.escola), maeId = actual['Escola Mae'] || actual._id, mae = maeId === actual._id ? actual : await obter('escola', maeId);
   if (!ids.includes(maeId)) return erro(res, 403, 'Só quem gere a escola principal pode acrescentar escolas.');
-  const plano = mae['Plano'] || 'Essencial', max = MAX_ESCOLAS[plano] || 1;
-  if (ids.length >= max) return erro(res, 400, plano === 'Essencial' ? 'O plano Essencial tem uma escola. Passe para o plano Pro para gerir duas escolas na mesma conta.' : 'O plano ' + plano + ' permite ' + max + ' escolas, e já tem ' + ids.length + '.' + (plano === 'Pro' ? ' Fale connosco para o plano Rede.' : ''));
+  const plano = mae['Plano'] || 'Essencial', max = planoDe(mae).escolas;
+  if (ids.length >= max) return erro(res, 400, plano === 'Essencial' && !planoDe(mae).medida ? 'O plano Essencial tem uma escola. Passe para o plano Pro para gerir duas escolas na mesma conta.' : 'O plano ' + plano + ' permite ' + max + ' escolas, e já tem ' + ids.length + '.' + (plano === 'Pro' ? ' Fale connosco para o plano Rede.' : ''));
   if (travao('escola-add|' + u._id, 5, 60)) return erro(res, 429, 'Muitas tentativas. Espere um pouco.');
   const nome = txt(b.nome, 120), nuit = soDigitos(b.nuit), provincia = txt(b.provincia, 40);
   const niveis = Array.isArray(b.niveis) ? [...new Set(b.niveis.map(x => String(x).toUpperCase()))].filter(k => NIVEIS[k]) : [];
