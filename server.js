@@ -50,7 +50,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.19.1';
+const VERSAO = 'gescolar-proxy 6.20.1';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -274,7 +274,7 @@ async function contaLocal(nome, body, tokenUser) {
     await rpc('gs_segredo_mudar', { p_tipo: 'user', p_id: s.u, p_segredo: hashSenha(body.nova) });
     return { status: 'success', response: {} };
   }
-  if (nome === 'enviar-email') throw new Error('Sem Resend configurado (RESEND_KEY e MAIL_FROM no Render).');
+  if (nome === 'enviar-email') throw new Error('Sem email configurado (BREVO_KEY ou RESEND_KEY, e MAIL_FROM, no Render).');
   throw new Error('Workflow desconhecido: ' + nome);
 }
 // ---------- ficheiros no Supabase Storage (bucket público «ficheiros»), quando o Bunny não está configurado ----------
@@ -368,7 +368,7 @@ app.use(async (req, res, next) => {
 // v6.17 · SUBSCRIÇÃO TERMINADA = SÓ CONSULTA
 //   A escola continua a entrar e a ver tudo, mas as rotas que registam ou alteram dados respondem 402.
 //   Ficam sempre livres: renovar a assinatura, mudar de escola, exportar, e levantar o saldo (o dinheiro é da escola).
-const ROTAS_ESCRITA = new Set(('anual-guardar aula-estado aula-marcar autorizado-apagar autorizado-guardar avisar-devedores chamada-guardar cobranca-guardar cobranca-extra cobranca-extra-anular codigo-acesso-guardar ' +
+const ROTAS_ESCRITA = new Set(('numeracao-guardar anual-guardar aula-estado aula-marcar autorizado-apagar autorizado-guardar avisar-devedores chamada-guardar cobranca-guardar cobranca-extra cobranca-extra-anular codigo-acesso-guardar ' +
   'codigo-licao-estado codigo-licao-guardar codigo-pergunta-estado codigo-pergunta-guardar comunicado-apagar comunicado-guardar conducao-docs-guardar curso-apagar curso-guardar disciplina-apagar disciplina-guardar disciplinas-modelo ' +
   'ensino-curso-apagar ensino-curso-guardar entrada-guardar escola-guardar estudante-documentos-guardar estudante-saida estudante-turma exame-marcar exame-resultado falta-justificar familias-convite horario-guardar ia-apreciacoes ' +
   'importar-estudantes inscrever inscricao-codigo-acesso inscricao-estado inscricao-online-matricular inscricao-online-recusar link-estado link-guardar matricular pagar pagar-balcao pauta-guardar pautas-publicar plano-visto ' +
@@ -1969,6 +1969,13 @@ const SMS_URL = process.env.SMS_URL || 'https://my.turbo.host/api/international-
 const RESEND_KEY = (process.env.RESEND_KEY || '').trim();
 const MAIL_FROM = (process.env.MAIL_FROM || '').trim();
 const RESEND_URL = process.env.RESEND_URL || 'https://api.resend.com/emails';
+// v6.20.1: Brevo (antigo Sendinblue). Com BREVO_KEY no Render, o email sai pelo Brevo; sem ela, continua pelo Resend (se houver) ou pelo Bubble.
+//    BREVO_KEY    chave da API v3 do Brevo (xkeysib-…), em SMTP & API → API Keys
+//    MAIL_FROM    remetente verificado no Brevo (Senders, Domains, IPs), ex.: Gescolar <nao-responder@gescolar.co.mz>
+const BREVO_KEY = (process.env.BREVO_KEY || '').trim();
+const BREVO_URL = process.env.BREVO_URL || 'https://api.brevo.com/v3/smtp/email';
+function remetente() { const m = /^\s*(.*?)\s*<\s*([^<>\s]+@[^<>\s]+)\s*>\s*$/.exec(MAIL_FROM); return m ? { name: m[1].replace(/^"|"$/g, '') || 'Gescolar', email: m[2] } : { name: 'Gescolar', email: MAIL_FROM }; }
+const EMAIL_POR = BREVO_KEY && MAIL_FROM ? 'brevo' : (RESEND_KEY && MAIL_FROM ? 'resend' : 'bubble');
 const escH = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // corpo do email com a cara do Gescolar; blocos = [{p:'texto'} | {codigo:'123456'} | {botao:'Texto', link:'https://…'} | {nota:'texto'}]
 // v5.25: cabeçalho azul com o logótipo e a faixa amarela da marca
@@ -2004,7 +2011,17 @@ async function enviarEmailBubble(email, assunto, texto) {
 async function enviarEmail(para, assunto, html, texto) {
   const email = String(para || '').trim().toLowerCase();
   if (!emailOk(email)) return { ok: false, erro: 'email inválido' };
-  if (!RESEND_KEY || !MAIL_FROM) return enviarEmailBubble(email, assunto, texto);
+  if (EMAIL_POR === 'brevo') {
+    try {
+      const r = await fetch(BREVO_URL, { method: 'POST', headers: { 'api-key': BREVO_KEY, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify(Object.assign({ sender: remetente(), to: [{ email }], subject: assunto }, html ? { htmlContent: html } : { textContent: String(texto || assunto) })), signal: AbortSignal.timeout(20000) });
+      const t = await r.text();
+      console.log('[email-brevo] ' + email + ' → ' + r.status + ' ' + t.slice(0, 200));
+      if (!r.ok) { let d = null; try { d = JSON.parse(t); } catch (e) {} return { ok: false, erro: String((d && (d.message || d.code)) || ('o Brevo respondeu ' + r.status)).slice(0, 200) }; }
+      return { ok: true };
+    } catch (e) { console.error('[email-brevo]', e.message); return { ok: false, erro: e.message }; }
+  }
+  if (EMAIL_POR !== 'resend') return enviarEmailBubble(email, assunto, texto);
   try {
     const r = await fetch(RESEND_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + RESEND_KEY, 'Content-Type': 'application/json' },
       body: JSON.stringify({ from: MAIL_FROM, to: [email], subject: assunto, html, text: texto }), signal: AbortSignal.timeout(20000) });
@@ -2215,13 +2232,58 @@ async function aplicarPago(pag, extra) {
   primEnfileirar(pag._id, pag['Escola']);   // v6.14: segue para o Primavera da escola, se a emissão estiver ligada (não espera)
   return documento;
 }
-async function proximoDocumento(escola) {
-  const ano = new Date().getFullYear();
-  const pagos = await procurarTodos('pagamento', [{ key: 'Escola', constraint_type: 'equals', value: escola }, { key: 'Documento', constraint_type: 'is_not_empty' }]);
-  const maior = pagos.map(p => String(p['Documento'] || '')).filter(d => d.indexOf('FR ' + ano + '/') === 0)
-    .map(d => parseInt(d.split('/')[1], 10) || 0).reduce((a, c) => Math.max(a, c), 0);
-  return 'FR ' + ano + '/' + String(maior + 1).padStart(6, '0');
+// v6.20: numeração das facturas-recibo personalizável por escola.
+//   Escola: «Doc Prefixo» (text, a série; por defeito FR) · «Doc Inicio» (number, 1.º número da série) · «Doc Inicio Ano» (number, ano a que o início se aplica)
+//           · «Doc Historico» (text, JSON com as últimas alterações: quem, quando, série e início)
+//   Regras: dentro de uma série a numeração é sempre seguida. O número inicial só se define enquanto a série ainda não tem documentos nesse ano;
+//   para recomeçar, abre-se outra série. Cada ano civil recomeça em 1, a não ser que a Direcção defina o início desse ano.
+const DOC_PREFIXO = /^[A-Z][A-Z0-9]{0,5}$/;
+function numeracaoDe(e) {
+  const prefixo = DOC_PREFIXO.test(e && e['Doc Prefixo'] || '') ? e['Doc Prefixo'] : 'FR';
+  const ano = new Date(Date.now() + 2 * 3600e3).getUTCFullYear();
+  const inicio = e && Number(e['Doc Inicio Ano']) === ano && Number(e['Doc Inicio']) >= 1 ? Math.floor(Number(e['Doc Inicio'])) : 1;
+  return { prefixo, ano, inicio };
 }
+async function ultimoDaSerie(escola, prefixo, ano) {
+  const pagos = await procurarTodos('pagamento', [{ key: 'Escola', constraint_type: 'equals', value: escola }, { key: 'Documento', constraint_type: 'is_not_empty' }]);
+  const base = prefixo + ' ' + ano + '/';
+  const nums = pagos.map(p => String(p['Documento'] || '')).filter(d => d.indexOf(base) === 0).map(d => parseInt(d.slice(base.length), 10) || 0);
+  return { ultimo: nums.reduce((a, c) => Math.max(a, c), 0), quantos: nums.length };
+}
+async function proximoDocumento(escola) {
+  const e = await obter('escola', escola).catch(() => null), n = numeracaoDe(e);
+  const u = await ultimoDaSerie(escola, n.prefixo, n.ano);
+  return n.prefixo + ' ' + n.ano + '/' + String(Math.max(u.ultimo + 1, n.inicio)).padStart(6, '0');
+}
+async function numeracaoOut(escolaId, e) {
+  const n = numeracaoDe(e), u = await ultimoDaSerie(escolaId, n.prefixo, n.ano);
+  let hist = []; try { hist = JSON.parse(e['Doc Historico'] || '[]'); } catch (x) { hist = []; }
+  const prox = Math.max(u.ultimo + 1, n.inicio);
+  return { prefixo: n.prefixo, ano: n.ano, inicio: n.inicio, emitidos: u.quantos, ultimo: u.ultimo ? n.prefixo + ' ' + n.ano + '/' + String(u.ultimo).padStart(6, '0') : '',
+    proximo: n.prefixo + ' ' + n.ano + '/' + String(prox).padStart(6, '0'), pode_mudar_inicio: u.quantos === 0, historico: (Array.isArray(hist) ? hist : []).slice(-10).reverse() };
+}
+app.post('/numeracao', exigeDireccao, rota(async (req, res) => {
+  const e = await obter('escola', req.escola);
+  res.json({ ok: true, numeracao: await numeracaoOut(req.escola, e) });
+}));
+app.post('/numeracao-guardar', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, e = await obter('escola', req.escola), actual = numeracaoDe(e);
+  const prefixo = String(b.prefixo === undefined ? actual.prefixo : b.prefixo).trim().toUpperCase();
+  if (!DOC_PREFIXO.test(prefixo)) return erro(res, 400, 'A série tem de ter 1 a 6 letras ou números, a começar por uma letra (por exemplo FR, FRA ou REC).');
+  const inicio = b.inicio === undefined || b.inicio === '' || b.inicio === null ? (prefixo === actual.prefixo ? actual.inicio : 1) : Math.floor(Number(b.inicio));
+  if (!(inicio >= 1 && inicio <= 999999)) return erro(res, 400, 'O número inicial tem de ser entre 1 e 999 999.');
+  const u = await ultimoDaSerie(req.escola, prefixo, actual.ano);
+  if (prefixo === actual.prefixo && inicio === actual.inicio) return res.json({ ok: true, numeracao: await numeracaoOut(req.escola, e), igual: true });
+  if (u.quantos > 0 && prefixo === actual.prefixo) return erro(res, 409, 'A série ' + prefixo + ' já tem ' + u.quantos + ' documento' + (u.quantos === 1 ? '' : 's') + ' emitido' + (u.quantos === 1 ? '' : 's') + ' em ' + actual.ano + ', por isso o número inicial já não pode mudar. Para recomeçar a contagem, abra uma série nova.');
+  if (u.quantos > 0 && inicio !== 1 && inicio !== u.ultimo + 1) return erro(res, 409, 'A série ' + prefixo + ' já foi usada em ' + actual.ano + ' e vai no número ' + u.ultimo + '. Ao voltar a ela, a contagem continua a partir daí; deixe o número inicial vazio.');
+  const comeca = u.quantos > 0 ? u.ultimo + 1 : inicio;
+  if (b.confirmo !== true) return res.status(428).json({ ok: false, confirmar: true, erro: 'Confirme a alteração da numeração.', resumo: { prefixo, inicio: comeca, ano: actual.ano, proximo: prefixo + ' ' + actual.ano + '/' + String(comeca).padStart(6, '0') } });
+  const eu = await obter('user', req.sessao.u).catch(() => null);
+  let hist = []; try { hist = JSON.parse(e['Doc Historico'] || '[]'); } catch (x) { hist = []; } if (!Array.isArray(hist)) hist = [];
+  hist.push({ em: new Date().toISOString(), por: txt((eu && eu['Nome Completo']) || 'Direcção', 60), prefixo, inicio: comeca, ano: actual.ano, antes: actual.prefixo });
+  await mudar('escola', req.escola, { 'Doc Prefixo': prefixo, 'Doc Inicio': u.quantos > 0 ? 1 : inicio, 'Doc Inicio Ano': actual.ano, 'Doc Historico': JSON.stringify(hist.slice(-20)) });
+  res.json({ ok: true, numeracao: await numeracaoOut(req.escola, await obter('escola', req.escola)) });
+}));
 
 async function cobrarOnline(req, res) {
   const b = req.body || {};
@@ -4237,7 +4299,7 @@ const recargaOut = x => ({ id: x._id, data: x['Pago Em'] || x['Created Date'] ||
 app.post('/sms-saldo', exigeDireccao, rota(async (req, res) => {
   const [e, recs] = await Promise.all([obter('escola', req.escola), procurarTodos('recargasms', daEscola(req.escola), 300).catch(() => [])]);
   res.json({ ok: true, creditos: creditosDe(e), usados: Number(e['SMS Usados'] || 0), iniciais: SMS_INICIAIS, poucos: SMS_POUCOS, pacotes: SMS_PACOTES,
-    email: RESEND_KEY && MAIL_FROM ? 'resend' : 'bubble', email_escola: e['Email'] || '',
+    email: EMAIL_POR, email_escola: e['Email'] || '',
     historico: recs.map(recargaOut).sort((a, b) => String(b.data || '').localeCompare(String(a.data || ''))) });
 }));
 app.post('/sms-recarregar', exigeSoDireccao, rota(async (req, res) => {
@@ -4331,7 +4393,7 @@ const ONLINE = m => ['mpesa', 'emola', 'cartao'].includes(String(m || '').toLowe
 app.post('/pl/estado', exigePlataforma, rota(async (req, res) => {
   const tem = (...ks) => ks.every(k => !!process.env[k]) ? 'configurado' : 'em falta';
   res.json({ ok: true, versao: VERSAO, dados: SUPA ? 'supabase' : 'bubble', supabase: tem('SUPABASE_URL', 'SUPABASE_SERVICE_KEY'), sessoes: SESSION_SECRET.length >= 32 ? 'configurado' : 'CURTO ou em falta (mínimo 32 caracteres)',
-    mozpayment: tem('MOZ_EMAIL', 'MOZ_SENHA', 'MOZ_WALLET'), webhook: tem('MOZ_WEBHOOK_KEY'), sms: tem('SMS_TOKEN', 'SMS_ORIGEM'), email: tem('RESEND_KEY', 'MAIL_FROM'), ia: tem('OPENAI_API_KEY'),
+    mozpayment: tem('MOZ_EMAIL', 'MOZ_SENHA', 'MOZ_WALLET'), webhook: tem('MOZ_WEBHOOK_KEY'), sms: tem('SMS_TOKEN', 'SMS_ORIGEM'), email: EMAIL_POR === 'bubble' ? 'em falta' : 'configurado (' + EMAIL_POR + ')', ia: tem('OPENAI_API_KEY'),
     ficheiros: BUNNY_OK ? 'bunny' : (SUPA ? 'supabase storage (links protegidos)' : 'bubble'), migracao: MIGRAR_ACTIVA ? 'LIGADA (desligue: apague MIGRAR_ACTIVA)' : 'desligada',
     bubble_antigo: (process.env.BUBBLE_TOKEN ? 'AINDA no Render: apague BUBBLE_BASE e BUBBLE_TOKEN' : 'removido'), limites: { sem_sessao_por_ip: LIMITE_ANON, por_sessao: LIMITE_SESSAO, com_sessao_por_ip: LIMITE_IP }, hora: new Date().toISOString() });
 }));
@@ -4863,7 +4925,10 @@ async function zumboEmitir(escolaId, c, est, enc, linhas, pag) {
     notes: txt('Gescolar ' + (pag['Documento'] || '') + (est['Numero'] ? ' · estudante n.º ' + est['Numero'] : ''), 120),
     lines: linhas.map(l => ({ title: l.descricao, description: l.descricao, quantity: 1, unit_price: semIva(l.valor), vat_rate: iva })) };
   if (cid) corpo.customer_id = cid;
-  const refp = pag['Transacao'] && pag['Transacao'] !== 'numerario' ? pag['Transacao'] : (pag['Referencia'] || ''); if (refp) corpo.payment_reference = txt(refp, 60);
+  // v6.20: a referência do pagamento no Zumbo é o número da factura-recibo do Gescolar; a transacção (M-Pesa, e-Mola, cartão) vai nas notas
+  const trans = pag['Transacao'] && pag['Transacao'] !== 'numerario' ? String(pag['Transacao']) : '';
+  corpo.payment_reference = txt(pag['Documento'] || trans || pag['Referencia'] || '', 60);
+  if (trans) corpo.notes = txt(corpo.notes + ' · transacção ' + trans, 200);
   let r, texto;
   try { r = await fetch(ZUMBO_API + '/cash-sales', { method: 'POST', redirect: 'manual', headers: { 'Authorization': 'Bearer ' + chave, 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(corpo), signal: AbortSignal.timeout(PRIM_ESPERA) }); texto = await r.text(); }
   catch (x) { throw new PrimErro('O Zumbo Cloud não respondeu a tempo. O Gescolar tenta de novo sozinho.', 'rede'); }
