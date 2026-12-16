@@ -20,6 +20,8 @@
 //    Horários e comunicados (v4.4): /horarios /horario-guardar · /comunicados /comunicado-guardar /comunicado-apagar
 //    Professores e notas (v4.5): entrada do professor por SMS · /prof/inicio /prof/pauta /prof/pauta-guardar
 //                                Direcção: /pautas-turma /pauta /pauta-guardar /pautas-publicar · portal: notas em /p/inicio
+//    Pagamento dos professores (v6.23): /salarios /salarios-config /salario-valor · hora de chegada nos atrasos
+//    Semanas de testes e exames (v6.22): /periodo-guardar /periodo-apagar · avisos no portal e no professor · testes no horário
 //    Calendário de testes (v6.21): /prof/testes /prof/teste-guardar /prof/teste-notas … · Direcção: /testes /teste-guardar /teste-notas …
 //                                cada teste pode ligar-se a uma coluna da pauta · portal: testes da turma em /p/inicio (só leitura)
 //    Escolinha (v5.3): avaliação descritiva nas pautas · /prof/diario /prof/diario-guardar · autorizados a recolher
@@ -52,7 +54,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.21.0';
+const VERSAO = 'gescolar-proxy 6.23.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -160,7 +162,7 @@ const bubble = (method, path, body) => pedido(BUBBLE_BASE + path, method, body);
 // nome da tabela como aparece no Bubble (o URL da Data API não tem espaços)
 const NOME_TABELA = { chamada: 'Chamada', falta: 'Falta', pauta: 'Pauta', horario: 'Horario', propina: 'Propina', pagamento: 'Pagamento', comunicado: 'Comunicado',
   subscricao: 'Subscricao', transferencia: 'Transferencia', cursoconducao: 'Curso Conducao', inscricaoconducao: 'Inscricao Conducao', viatura: 'Viatura',
-  aulapratica: 'Aula Pratica', exameconducao: 'Exame Conducao', linkinscricao: 'Link Inscricao', inscricaoonline: 'Inscricao Online', diarioentrada: 'Diario Entrada', autorizadorecolha: 'Autorizado Recolha', perguntacodigo: 'Pergunta Codigo', testecodigo: 'Teste Codigo', aulateorica: 'Aula Teorica', licaocodigo: 'Licao Codigo', chatturma: 'Chat Turma', mensagemchat: 'Mensagem Chat', planoaula: 'Plano Aula', aulavideo: 'Aula Video', aulaaovivo: 'Aula Ao Vivo', testeagendado: 'Teste Agendado',
+  aulapratica: 'Aula Pratica', exameconducao: 'Exame Conducao', linkinscricao: 'Link Inscricao', inscricaoonline: 'Inscricao Online', diarioentrada: 'Diario Entrada', autorizadorecolha: 'Autorizado Recolha', perguntacodigo: 'Pergunta Codigo', testecodigo: 'Teste Codigo', aulateorica: 'Aula Teorica', licaocodigo: 'Licao Codigo', chatturma: 'Chat Turma', mensagemchat: 'Mensagem Chat', planoaula: 'Plano Aula', aulavideo: 'Aula Video', aulaaovivo: 'Aula Ao Vivo', testeagendado: 'Teste Agendado', periodoavaliacao: 'Periodo Avaliacao',
   turma: 'Turma', disciplina: 'Disciplina', professor: 'Professor', estudante: 'Estudante', encarregado: 'Encarregado', escola: 'Escola' };
 const nomeTabela = t => NOME_TABELA[t] || t;
 // erro do Bubble ao ler uma lista: quase sempre é a tabela que não existe (404) ou um campo que falta (400)
@@ -377,7 +379,7 @@ const ROTAS_ESCRITA = new Set(('numeracao-guardar anual-guardar aula-estado aula
   'professor-apagar professor-assiduidade-guardar professor-convite professor-guardar professores-convite propinas-gerar sms-teste tecnico-estagio-guardar teorica-apagar teorica-guardar turma-apagar turma-guardar viatura-apagar viatura-guardar ' +
   'avaliacao-modelo-guardar avaliacao-regras-guardar contabilidade-emissao contabilidade-guardar contabilidade-reemitir contabilidade-testar ensino-curso-avaliacao ensino-modelo-guardar entrada-anular equipa-criar equipa-estado escola-adicionar ' +
   'matriculas-config-guardar multas-regras-guardar renovar-matriculas renovar-por-resultado repeticao-cobrar sms-recarregar taxas-guardar ' +
-  'teste-guardar teste-apagar teste-notas-guardar prof/teste-guardar prof/teste-apagar prof/teste-notas-guardar prof/pauta-guardar prof/chamada-guardar prof/aula-estado prof/diario-guardar prof/plano-guardar prof/plano-apagar prof/plano-ia prof/ia-apreciacoes').split(/\s+/).map(x => '/' + x));
+  'salarios-config salario-valor periodo-guardar periodo-apagar teste-guardar teste-apagar teste-notas-guardar prof/teste-guardar prof/teste-apagar prof/teste-notas-guardar prof/pauta-guardar prof/chamada-guardar prof/aula-estado prof/diario-guardar prof/plano-guardar prof/plano-apagar prof/plano-ia prof/ia-apreciacoes').split(/\s+/).map(x => '/' + x));
 const cacheConsulta = new Map();   // escola → { bloq, ate, exp }
 async function soConsulta(escolaId) {
   const c = cacheConsulta.get(escolaId); if (c && c.exp > Date.now()) return c;
@@ -2574,6 +2576,7 @@ app.post('/p/inicio', exigePortal, rota(async (req, res) => {
       tecnico: (t && (t['Nivel'] === NIVEIS.TEC || t['Nivel'] === 'TEC') && e['Curso']) ? await percursoPortal(req.escola, e, cache) : null,
       conducao: await conducaoDoEstudante(req.escola, e._id, cache).catch(err => { console.error('[portal] condução', err.message); return null; }),
       testes: ehESC(t) ? [] : await testesDoEstudante(req.escola, e, cache).catch(err => { console.error('[portal] testes', err.message); return []; }),
+      periodos: (ehESC(t) || !e['Turma']) ? [] : (await periodosPara(req.escola, [e['Turma']], cache).catch(() => [])).map(p => periodoOut(p, null)),
       comunicados: await comunicadosPara(req.escola, [e['Turma']].filter(Boolean), cache).catch(err => { console.error('[portal] comunicados', err.message); return []; }),
       propinas: ps,
       divida: ps.filter(p => p.estado === 'atrasada').reduce((x, p) => x + p.total, 0),
@@ -3241,13 +3244,15 @@ const EST_PROF = { presente: 'Presente', faltou: 'Faltou', justificada: 'Falta j
 app.post('/professores-assiduidade', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {}, hoje = hojeMZ().data;
   const data = b.data && dataOk(b.data) && b.data <= hoje ? String(b.data) : hoje, mes = data.slice(0, 7);
-  const [profs, reg] = await Promise.all([procurarTodos('professor', daEscola(req.escola)), procurarTodos('faltaprofessor', daEscola(req.escola), 20000).catch(() => [])]);
-  const doDia = {}, noMes = {};
+  const [profs, reg, carga, esc] = await Promise.all([procurarTodos('professor', daEscola(req.escola)), procurarTodos('faltaprofessor', daEscola(req.escola), 20000).catch(() => []), cargaProfessores(req.escola), obter('escola', req.escola)]);
+  const doDia = {}, noMes = {}, dw = new Date(data + 'T12:00:00Z').getUTCDay(), tol = cfgPagamento(esc).tolerancia;
   reg.forEach(x => { if (x['Data'] === data) doDia[x['Professor']] = x;
     if (String(x['Data'] || '').slice(0, 7) === mes) { const m = noMes[x['Professor']] = noMes[x['Professor']] || { faltou: 0, justificada: 0, atraso: 0, presente: 0 }; if (m[x['Estado']] != null) m[x['Estado']]++; } });
   const lista = profs.filter(p => p['Activo'] !== false).map(p => { const x = doDia[p._id], m = noMes[p._id] || { faltou: 0, justificada: 0, atraso: 0, presente: 0 };
-    return { id: p._id, nome: p['Nome'], telefone: p['Telefone'] || '', estado: x ? x['Estado'] : '', nota: x ? (x['Nota'] || '') : '', mes: m }; }).sort((a, c) => a.nome.localeCompare(c.nome, 'pt'));
-  res.json({ ok: true, data, hoje, estados: EST_PROF, professores: lista,
+    const c = (carga[p._id] || {})[dw], ch = x && x['Chegada'] ? minHM(x['Chegada']) : null;
+    return { id: p._id, nome: p['Nome'], telefone: p['Telefone'] || '', estado: x ? x['Estado'] : '', nota: x ? (x['Nota'] || '') : '', chegada: x ? (x['Chegada'] || '') : '', mes: m,
+      inicio: c ? hmDe(c.inicio) : '', aulas_min: c ? c.min : 0, atraso_min: c && ch != null ? Math.max(0, ch - c.inicio) : null }; }).sort((a, c) => a.nome.localeCompare(c.nome, 'pt'));
+  res.json({ ok: true, data, hoje, estados: EST_PROF, professores: lista, tolerancia: tol,
     totais: { presentes: lista.filter(p => p.estado === 'presente').length, faltaram: lista.filter(p => p.estado === 'faltou').length, justificadas: lista.filter(p => p.estado === 'justificada').length,
       atrasos: lista.filter(p => p.estado === 'atraso').length, por_marcar: lista.filter(p => !p.estado).length } });
 }));
@@ -3255,7 +3260,7 @@ app.post('/professor-assiduidade-guardar', exigeDireccao, rota(async (req, res) 
   const b = req.body || {}, hoje = hojeMZ().data, data = String(b.data || hoje);
   if (!dataOk(data)) return erro(res, 400, 'A data não é válida.');
   if (data > hoje) return erro(res, 400, 'Não se marca a assiduidade de dias que ainda não chegaram.');
-  const marcas = Array.isArray(b.marcas) ? b.marcas.slice(0, 500) : [{ professor: b.professor, estado: b.estado, nota: b.nota }];
+  const marcas = Array.isArray(b.marcas) ? b.marcas.slice(0, 500) : [{ professor: b.professor, estado: b.estado, nota: b.nota, chegada: b.chegada }];
   const profs = await procurarTodos('professor', daEscola(req.escola)), meus = new Set(profs.filter(p => p['Activo'] !== false).map(p => p._id));
   const reg = (await procurarTodos('faltaprofessor', daEscola(req.escola).concat([{ key: 'Data', constraint_type: 'equals', value: data }]), 5000).catch(() => []));
   let gravadas = 0;
@@ -3265,12 +3270,93 @@ app.post('/professor-assiduidade-guardar', exigeDireccao, rota(async (req, res) 
     if (estado && !EST_PROF[estado]) return erro(res, 400, 'Escolha: presente, faltou, falta justificada ou atraso.');
     const ant = reg.filter(x => x['Professor'] === pid);
     if (!estado) { for (const x of ant) await apagar('faltaprofessor', x._id).catch(() => {}); gravadas++; continue; }
-    const campos = { 'Escola': req.escola, 'Professor': pid, 'Data': data, 'Estado': estado, 'Nota': txt(m.nota, 200), 'Registado Por': req.sessao.u };
+    const chegada = estado === 'atraso' ? String((m && m.chegada) || '') : '';
+    if (chegada && !/^([01]\d|2[0-3]):[0-5]\d$/.test(chegada)) return erro(res, 400, 'Escreva a hora de chegada (ex.: 07:25).');
+    const campos = { 'Escola': req.escola, 'Professor': pid, 'Data': data, 'Estado': estado, 'Nota': txt(m.nota, 200), 'Chegada': chegada, 'Registado Por': req.sessao.u };
     if (ant.length) { await mudar('faltaprofessor', ant[0]._id, campos); for (const x of ant.slice(1)) await apagar('faltaprofessor', x._id).catch(() => {}); }
     else await criar('faltaprofessor', campos);
     gravadas++;
   }
   res.json({ ok: true, gravadas });
+}));
+// ============================================================
+//  v6.23 · PAGAMENTO DOS PROFESSORES POR HORA
+//  Professor: Valor Hora (number, MT). Escola: Pagamento Professores (text, JSON) = { tolerancia, justificada_paga, sem_aulas:[datas] }
+//  Falta Professor: Chegada (text HH:MM) quando o estado é «atraso».
+//  Conta: as aulas do horário (duração de cada tempo) em cada dia lectivo do mês, de segunda a sábado, sem os dias sem aulas.
+//    Falta → saem as horas desse dia. Falta justificada → sai também, salvo se a escola escolher pagar.
+//    Atraso → sai o tempo depois da tolerância, contado a partir da primeira aula do dia.
+//    Dia sem marcação conta como dado. Só a Direcção vê e altera (não a Secretaria).
+// ============================================================
+const minHM = h => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(h || '')); return m ? (+m[1]) * 60 + (+m[2]) : null; };
+function cfgPagamento(e) {
+  let c = {}; try { c = JSON.parse((e && e['Pagamento Professores']) || '{}') || {}; } catch (x) { c = {}; }
+  const tol = Math.round(Number(c.tolerancia)); 
+  return { tolerancia: tol >= 0 && tol <= 120 ? tol : 10, justificada_paga: c.justificada_paga !== false, sem_aulas: (Array.isArray(c.sem_aulas) ? c.sem_aulas : []).filter(dataOk).sort() };
+}
+// minutos de aula de cada professor em cada dia da semana (1–6), e a hora da primeira aula
+async function cargaProfessores(escola) {
+  const f = daEscola(escola);
+  const [turmas, hs] = await Promise.all([procurarTodos('turma', f), procurarTodos('horario', f)]);
+  const TM = Object.fromEntries(turmas.filter(t => t['Activa'] !== false).map(t => [t._id, t])), C = {};
+  for (const h of hs) {
+    const t = TM[h['Turma']], g = t && lerGrelha(h['Grelha']); if (!g) continue;
+    for (const [k, a] of Object.entries(g.aulas || {})) {
+      const [dia, ti] = k.split('-').map(Number), tp = (g.tempos || [])[ti]; if (!tp || !a || !a.d) continue;
+      const pid = a.p || t['Professor Titular']; if (!pid) continue;
+      const i = minHM(tp.i), fm = minHM(tp.f); if (i == null || fm == null || fm <= i) continue;
+      const c = ((C[pid] = C[pid] || {})[dia] = C[pid][dia] || { min: 0, inicio: null }); c.min += fm - i; if (c.inicio == null || i < c.inicio) c.inicio = i;
+    }
+  }
+  return C;
+}
+const hmDe = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+function calcularMes(prof, carga, regs, cfg, mes, ate) {
+  const C = carga[prof._id] || {}, sem = new Set(cfg.sem_aulas), R = {}; regs.forEach(x => { R[x['Data']] = x; });
+  const [a, m] = mes.split('-').map(Number), nd = new Date(Date.UTC(a, m, 0)).getUTCDate();
+  let prev = 0, falta = 0, just = 0, atraso = 0; const dias = [];
+  for (let d = 1; d <= nd; d++) {
+    const data = mes + '-' + String(d).padStart(2, '0'); if (data > ate) break;
+    const dw = new Date(data + 'T12:00:00Z').getUTCDay(), c = C[dw]; if (!dw || !c || !c.min || sem.has(data)) continue;
+    prev += c.min; const x = R[data]; if (!x) continue;
+    if (x['Estado'] === 'faltou') { falta += c.min; dias.push({ data, estado: 'faltou', min: c.min }); }
+    else if (x['Estado'] === 'justificada') { if (!cfg.justificada_paga) just += c.min; dias.push({ data, estado: 'justificada', min: cfg.justificada_paga ? 0 : c.min }); }
+    else if (x['Estado'] === 'atraso') {
+      const ch = minHM(x['Chegada']), late = ch == null ? null : Math.max(0, ch - c.inicio), corta = late == null ? 0 : Math.min(c.min, Math.max(0, late - cfg.tolerancia));
+      atraso += corta; dias.push({ data, estado: 'atraso', chegada: x['Chegada'] || '', inicio: hmDe(c.inicio), atraso: late, min: corta });
+    }
+  }
+  const pagar = Math.max(0, prev - falta - just - atraso), vh = Number(prof['Valor Hora']) || 0;
+  return { min_previstos: prev, min_falta: falta, min_justificada: just, min_atraso: atraso, min_pagar: pagar, valor_hora: vh, valor: Math.round(pagar / 60 * vh * 100) / 100,
+    semanal: [1, 2, 3, 4, 5, 6].reduce((s, k) => s + ((C[k] && C[k].min) || 0), 0), dias };
+}
+app.post('/salarios', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, hoje = hojeMZ().data, mes = /^\d{4}-\d{2}$/.test(String(b.mes || '')) ? String(b.mes) : hoje.slice(0, 7);
+  const fimMes = mes + '-31', ate = fimMes < hoje ? fimMes : hoje;
+  const [e, profs, carga, regs] = await Promise.all([obter('escola', req.escola), procurarTodos('professor', daEscola(req.escola)), cargaProfessores(req.escola),
+    procurarTodos('faltaprofessor', daEscola(req.escola), 20000).catch(() => [])]);
+  const cfg = cfgPagamento(e), porProf = {}; regs.filter(x => String(x['Data'] || '').slice(0, 7) === mes).forEach(x => { (porProf[x['Professor']] = porProf[x['Professor']] || []).push(x); });
+  const L = profs.filter(p => p['Activo'] !== false).map(p => Object.assign({ id: p._id, nome: p['Nome'] || '', telefone: p['Telefone'] || '' }, calcularMes(p, carga, porProf[p._id] || [], cfg, mes, ate)))
+    .sort((x, y) => x.nome.localeCompare(y.nome, 'pt'));
+  // previsão do mês inteiro (para o mês em curso)
+  const prevMes = mes === hoje.slice(0, 7) ? Object.fromEntries(profs.map(p => [p._id, calcularMes(p, carga, [], cfg, mes, fimMes).min_previstos])) : null;
+  L.forEach(p => { p.min_mes = prevMes ? prevMes[p.id] : p.min_previstos; });
+  res.json({ ok: true, mes, ate, hoje, config: cfg, escola: e['Nome'] || '', professores: L,
+    totais: { valor: Math.round(L.reduce((s, p) => s + p.valor, 0) * 100) / 100, min_pagar: L.reduce((s, p) => s + p.min_pagar, 0), sem_valor: L.filter(p => !p.valor_hora).length } });
+}));
+app.post('/salarios-config', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, tol = Math.round(Number(b.tolerancia));
+  if (!(tol >= 0 && tol <= 120)) return erro(res, 400, 'A tolerância vai de 0 a 120 minutos.');
+  const sem = [...new Set((Array.isArray(b.sem_aulas) ? b.sem_aulas : []).map(String).filter(dataOk))].sort().slice(-200);
+  const cfg = { tolerancia: tol, justificada_paga: b.justificada_paga !== false, sem_aulas: sem };
+  await mudar('escola', req.escola, { 'Pagamento Professores': JSON.stringify(cfg) });
+  res.json({ ok: true, config: cfg });
+}));
+app.post('/salario-valor', exigeSoDireccao, rota(async (req, res) => {
+  const b = req.body || {}, p = await daMinhaEscola('professor', String(b.professor || ''), req.escola), v = Number(String(b.valor_hora == null ? '' : b.valor_hora).replace(',', '.'));
+  if (!(isFinite(v) && v >= 0 && v <= 100000)) return erro(res, 400, 'Escreva o valor por hora em meticais (ex.: 150).');
+  await mudar('professor', p._id, { 'Valor Hora': Math.round(v * 100) / 100 });
+  res.json({ ok: true, valor_hora: Math.round(v * 100) / 100 });
 }));
 app.post('/tecnico-estagio-guardar', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {};
@@ -3506,6 +3592,12 @@ app.post('/prof/inicio', exigeProfessor, rota(async (req, res) => {
       estudantes: ests.filter(e => e['Turma'] === t._id && (e['Estado'] || 'activo') === 'activo').length, chamada: hoje.dia !== 0 && feitas.includes(t._id + '|' + TEMPO_DIA) }))
       .sort((x, y) => x.turma_nome.localeCompare(y.turma_nome, 'pt')),
     conducao: await praticasDoInstrutor(req.escola, req.sessao.u).catch(err => { console.error('[prof] condução', err.message); return null; }),
+    // v6.22: testes das suas turmas e disciplinas (para o horário e o início) e semanas de testes/exames das suas turmas
+    testes: await (async () => { const hoje = hojeMZ().data, ok = new Set(meus.map(p => p.turma + '|' + p.disciplina));
+      return (await procurarTodos('testeagendado', daEscola(req.escola), 5000).catch(() => [])).filter(t => ok.has(t['Turma'] + '|' + t['Disciplina']) && String(t['Data'] || '') >= somaDiasISO(hoje, -7) && String(t['Data'] || '') <= somaDiasISO(hoje, 60))
+        .map(t => ({ id: t._id, data: t['Data'], inicio: t['Inicio'] || '', fim: t['Fim'] || '', tipo: t['Tipo'] || 'Teste', titulo: t['Titulo'] || '', turma_id: t['Turma'], turma: (TM[t['Turma']] || {})['Nome'] || '', disciplina_id: t['Disciplina'], disciplina: (DM[t['Disciplina']] || {})['Nome'] || '', cor: (DM[t['Disciplina']] || {})['Cor'] || '#0A64DC' }))
+        .sort((x, y) => x.data.localeCompare(y.data) || x.inicio.localeCompare(y.inicio)); })().catch(() => []),
+    periodos: (await periodosPara(req.escola, [...new Set(meus.map(p => p.turma).concat(a.turmas.filter(t => t['Professor Titular'] === req.sessao.u).map(t => t._id)))], null).catch(() => [])).map(p => periodoOut(p, TM)),
     codigo: (escRaw['Niveis'] || []).includes(NIVEIS.CON),
     comunicados: cs.filter(c => !c['Turma']).map(c => comOut(c)).sort((x, y) => String(y.data || '').localeCompare(String(x.data || ''))).slice(0, 10) });
 }));
@@ -3584,7 +3676,9 @@ async function testesLista(req, res, prof) {
   const L = lt.filter(t => ok.has(t['Turma'] + '|' + t['Disciplina']) && String(t['Data'] || '') >= desde)
     .map(t => testeOut(t, N, colunaInfo(P[chavePauta(t['Turma'], t['Disciplina'], t['Trimestre'])], t['Coluna'], nT[t['Turma']] || 0, MD[t['Turma']])))
     .sort((x, y) => x.data.localeCompare(y.data) || x.inicio.localeCompare(y.inicio));
-  res.json({ ok: true, hoje, tipos: TIPOS_TESTE, pares: N.pares, testes: L });
+  const turmasMinhas = prof ? [...new Set(N.pares.map(p => p.turma))] : null;
+  const periodos = (await periodosPara(req.escola, turmasMinhas, null, prof ? '' : somaDiasISO(hoje, -120))).map(p => periodoOut(p, N.TM));
+  res.json({ ok: true, hoje, tipos: TIPOS_TESTE, pares: N.pares, testes: L, periodos });
 }
 // colunas da pauta que o teste pode usar
 async function testeColunas(req, res, prof) {
@@ -3748,6 +3842,44 @@ async function testesDoEstudante(escola, est, cache) {
       disciplina: D['Nome'] || '', cor: D['Cor'] || '#0A64DC', trimestre: Number(t['Trimestre'] || 1), remarcado: !!t['Remarcado'], data_anterior: t['Data Anterior'] || '', nota, de };
   }).sort((x, y) => x.data.localeCompare(y.data) || x.inicio.localeCompare(y.inicio));
 }
+// ---------- v6.22 · semanas de testes e exames (períodos de avaliação) ----------
+//  Tabela nova (criada sozinha): Periodo Avaliacao (periodoavaliacao) — Escola · Nome · Tipo (testes|exames|outro) · Inicio · Fim (AAAA-MM-DD)
+//    · Turmas (lista de ids; vazia = todas as turmas) · Mensagem
+//  Marca a Direcção/Secretaria. Aparece aos estudantes, encarregados e professores das turmas abrangidas,
+//  desde 30 dias antes de começar até ao último dia.
+const TIPOS_PERIODO = { testes: 'Testes', exames: 'Exames', outro: 'Avaliações' };
+function periodoOut(p, TM) {
+  const turmas = Array.isArray(p['Turmas']) ? p['Turmas'] : [];
+  return { id: p._id, nome: p['Nome'] || '', tipo: TIPOS_PERIODO[p['Tipo']] ? p['Tipo'] : 'testes', tipo_nome: TIPOS_PERIODO[p['Tipo']] || 'Testes', inicio: p['Inicio'] || '', fim: p['Fim'] || '',
+    turmas, turmas_nomes: turmas.map(t => (TM && TM[t] && TM[t]['Nome']) || '').filter(Boolean), mensagem: p['Mensagem'] || '' };
+}
+// períodos que interessam a estas turmas (null = todas), a partir de «desde» (por defeito: os que ainda não acabaram)
+async function periodosPara(escola, turmaIds, cache, desde) {
+  const hoje = hojeMZ().data, ate = somaDiasISO(hoje, 30);
+  const L = await (cache && cache.per ? cache.per : (cache ? (cache.per = procurarTodos('periodoavaliacao', daEscola(escola), 500).catch(() => [])) : procurarTodos('periodoavaliacao', daEscola(escola), 500).catch(() => [])));
+  return L.filter(p => String(p['Fim'] || '') >= (desde || hoje) && (desde ? true : String(p['Inicio'] || '') <= ate)
+      && (!turmaIds || !(p['Turmas'] || []).length || (p['Turmas'] || []).some(t => turmaIds.includes(t))))
+    .sort((a, b) => String(a['Inicio'] || '').localeCompare(String(b['Inicio'] || '')));
+}
+app.post('/periodo-guardar', exigeDireccao, rota(async (req, res) => {
+  const b = req.body || {}, id = String(b.id || ''), hoje = hojeMZ().data;
+  if (id) await daMinhaEscola('periodoavaliacao', id, req.escola);
+  const nome = txt(b.nome, 60), tipo = TIPOS_PERIODO[b.tipo] ? b.tipo : 'testes', inicio = String(b.inicio || ''), fim = String(b.fim || '');
+  if (!nome) return erro(res, 400, 'Escreva o nome (ex.: Semana de testes gerais).');
+  if (!dataOk(inicio) || !dataOk(fim)) return erro(res, 400, 'Escolha o primeiro e o último dia.');
+  if (fim < inicio) return erro(res, 400, 'O último dia tem de ser depois do primeiro.');
+  if (inicio < somaDiasISO(hoje, -400) || fim > somaDiasISO(hoje, 400)) return erro(res, 400, 'As datas têm de ser dentro do ano lectivo.');
+  if (diasEntre(inicio, fim) > 62) return erro(res, 400, 'Um período de avaliação tem no máximo 2 meses.');
+  const turmasEsc = new Set((await procurarTodos('turma', daEscola(req.escola))).map(t => t._id));
+  const turmas = [...new Set((Array.isArray(b.turmas) ? b.turmas : []).map(String))].filter(t => turmasEsc.has(t));
+  const campos = { 'Escola': req.escola, 'Nome': nome, 'Tipo': tipo, 'Inicio': inicio, 'Fim': fim, 'Turmas': turmas, 'Mensagem': txt(b.mensagem, 400) };
+  let novo = id; if (id) await mudar('periodoavaliacao', id, campos); else novo = await criar('periodoavaliacao', campos);
+  res.json({ ok: true, id: novo });
+}));
+app.post('/periodo-apagar', exigeDireccao, rota(async (req, res) => {
+  const p = await daMinhaEscola('periodoavaliacao', String((req.body || {}).id || ''), req.escola);
+  await apagar('periodoavaliacao', p._id); res.json({ ok: true });
+}));
 app.post('/prof/testes', exigeProfessor, rota((req, res) => testesLista(req, res, true)));
 app.post('/prof/teste-colunas', exigeProfessor, rota((req, res) => testeColunas(req, res, true)));
 app.post('/prof/teste-guardar', exigeProfessor, rota((req, res) => testeGuardar(req, res, true)));
