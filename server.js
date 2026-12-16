@@ -20,6 +20,8 @@
 //    Horários e comunicados (v4.4): /horarios /horario-guardar · /comunicados /comunicado-guardar /comunicado-apagar
 //    Professores e notas (v4.5): entrada do professor por SMS · /prof/inicio /prof/pauta /prof/pauta-guardar
 //                                Direcção: /pautas-turma /pauta /pauta-guardar /pautas-publicar · portal: notas em /p/inicio
+//    Calendário de testes (v6.21): /prof/testes /prof/teste-guardar /prof/teste-notas … · Direcção: /testes /teste-guardar /teste-notas …
+//                                cada teste pode ligar-se a uma coluna da pauta · portal: testes da turma em /p/inicio (só leitura)
 //    Escolinha (v5.3): avaliação descritiva nas pautas · /prof/diario /prof/diario-guardar · autorizados a recolher
 //    Saldo e levantamentos (v5.8): /saldo /levantar (B2C M-Pesa/e-Mola) /sacar-cartao · /pl/saques /pl/saque-estado
 //    Inscrições online (v5.7): links públicos personalizados com pagamento · /links /link-guardar /inscricoes-online · /pub/link /pub/inscrever
@@ -50,7 +52,7 @@
 const express = require('express');
 const crypto = require('crypto');
 
-const VERSAO = 'gescolar-proxy 6.20.1';
+const VERSAO = 'gescolar-proxy 6.21.0';
 const PORT = process.env.PORT || 8080;
 const BUBBLE_BASE = (process.env.BUBBLE_BASE || '').replace(/\/+$/, '');
 const BUBBLE_WF = BUBBLE_BASE.replace(/\/obj$/, '/wf');
@@ -158,7 +160,7 @@ const bubble = (method, path, body) => pedido(BUBBLE_BASE + path, method, body);
 // nome da tabela como aparece no Bubble (o URL da Data API não tem espaços)
 const NOME_TABELA = { chamada: 'Chamada', falta: 'Falta', pauta: 'Pauta', horario: 'Horario', propina: 'Propina', pagamento: 'Pagamento', comunicado: 'Comunicado',
   subscricao: 'Subscricao', transferencia: 'Transferencia', cursoconducao: 'Curso Conducao', inscricaoconducao: 'Inscricao Conducao', viatura: 'Viatura',
-  aulapratica: 'Aula Pratica', exameconducao: 'Exame Conducao', linkinscricao: 'Link Inscricao', inscricaoonline: 'Inscricao Online', diarioentrada: 'Diario Entrada', autorizadorecolha: 'Autorizado Recolha', perguntacodigo: 'Pergunta Codigo', testecodigo: 'Teste Codigo', aulateorica: 'Aula Teorica', licaocodigo: 'Licao Codigo', chatturma: 'Chat Turma', mensagemchat: 'Mensagem Chat', planoaula: 'Plano Aula', aulavideo: 'Aula Video', aulaaovivo: 'Aula Ao Vivo',
+  aulapratica: 'Aula Pratica', exameconducao: 'Exame Conducao', linkinscricao: 'Link Inscricao', inscricaoonline: 'Inscricao Online', diarioentrada: 'Diario Entrada', autorizadorecolha: 'Autorizado Recolha', perguntacodigo: 'Pergunta Codigo', testecodigo: 'Teste Codigo', aulateorica: 'Aula Teorica', licaocodigo: 'Licao Codigo', chatturma: 'Chat Turma', mensagemchat: 'Mensagem Chat', planoaula: 'Plano Aula', aulavideo: 'Aula Video', aulaaovivo: 'Aula Ao Vivo', testeagendado: 'Teste Agendado',
   turma: 'Turma', disciplina: 'Disciplina', professor: 'Professor', estudante: 'Estudante', encarregado: 'Encarregado', escola: 'Escola' };
 const nomeTabela = t => NOME_TABELA[t] || t;
 // erro do Bubble ao ler uma lista: quase sempre é a tabela que não existe (404) ou um campo que falta (400)
@@ -375,7 +377,7 @@ const ROTAS_ESCRITA = new Set(('numeracao-guardar anual-guardar aula-estado aula
   'professor-apagar professor-assiduidade-guardar professor-convite professor-guardar professores-convite propinas-gerar sms-teste tecnico-estagio-guardar teorica-apagar teorica-guardar turma-apagar turma-guardar viatura-apagar viatura-guardar ' +
   'avaliacao-modelo-guardar avaliacao-regras-guardar contabilidade-emissao contabilidade-guardar contabilidade-reemitir contabilidade-testar ensino-curso-avaliacao ensino-modelo-guardar entrada-anular equipa-criar equipa-estado escola-adicionar ' +
   'matriculas-config-guardar multas-regras-guardar renovar-matriculas renovar-por-resultado repeticao-cobrar sms-recarregar taxas-guardar ' +
-  'prof/pauta-guardar prof/chamada-guardar prof/aula-estado prof/diario-guardar prof/plano-guardar prof/plano-apagar prof/plano-ia prof/ia-apreciacoes').split(/\s+/).map(x => '/' + x));
+  'teste-guardar teste-apagar teste-notas-guardar prof/teste-guardar prof/teste-apagar prof/teste-notas-guardar prof/pauta-guardar prof/chamada-guardar prof/aula-estado prof/diario-guardar prof/plano-guardar prof/plano-apagar prof/plano-ia prof/ia-apreciacoes').split(/\s+/).map(x => '/' + x));
 const cacheConsulta = new Map();   // escola → { bloq, ate, exp }
 async function soConsulta(escolaId) {
   const c = cacheConsulta.get(escolaId); if (c && c.exp > Date.now()) return c;
@@ -2571,6 +2573,7 @@ app.post('/p/inicio', exigePortal, rota(async (req, res) => {
       anual: await anualPortal(req.escola, e, t, cache).catch(err => { console.error('[portal] anual', err.message); return null; }),
       tecnico: (t && (t['Nivel'] === NIVEIS.TEC || t['Nivel'] === 'TEC') && e['Curso']) ? await percursoPortal(req.escola, e, cache) : null,
       conducao: await conducaoDoEstudante(req.escola, e._id, cache).catch(err => { console.error('[portal] condução', err.message); return null; }),
+      testes: ehESC(t) ? [] : await testesDoEstudante(req.escola, e, cache).catch(err => { console.error('[portal] testes', err.message); return []; }),
       comunicados: await comunicadosPara(req.escola, [e['Turma']].filter(Boolean), cache).catch(err => { console.error('[portal] comunicados', err.message); return []; }),
       propinas: ps,
       divida: ps.filter(p => p.estado === 'atrasada').reduce((x, p) => x + p.total, 0),
@@ -3529,6 +3532,235 @@ app.post('/pauta-guardar', exigeDireccao, rota(async (req, res) => {
   const eu = await obter('user', req.sessao.u).catch(() => null);
   await guardarPauta(req, res, (eu && eu['Nome Completo']) || 'Direcção');
 }));
+// ============================================================
+//  v6.21 · CALENDÁRIO DE TESTES
+//  Tabela nova (criada sozinha no Supabase): Teste Agendado (testeagendado)
+//    Escola · Turma · Disciplina · Trimestre (number) · Data (AAAA-MM-DD) · Inicio · Fim (HH:MM) · Tipo · Titulo · Conteudos · Sala
+//    · Coluna (id da coluna da pauta, ou vazio) · Coluna Criada (yes/no) · Criado Por · Remarcado (yes/no) · Data Anterior
+//  Marcam: os professores (só das turmas e disciplinas que dão) e a Direcção/Secretaria. Estudantes e encarregados só vêem (no portal).
+//  Cada teste pode ficar ligado a uma coluna da pauta (ex.: ACS 2): as notas lançadas no teste vão direitas para essa coluna.
+//  As notas só aparecem no portal quando a pauta estiver publicada, como antes.
+// ============================================================
+const TIPOS_TESTE = ['Teste', 'Trabalho', 'Prova oral', 'Prova prática', 'Avaliação trimestral', 'Exame', 'Outro'];
+const horaOk = h => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(h || ''));
+const somaDiasISO = (d, n) => { const x = new Date(d + 'T12:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+function erroP(st, msg) { const e = new Error(msg); e.publico = st; return e; }
+// modo da pauta de uma turma: só a numérica (ACS/AT) e a semestral (testes/exame) têm colunas de notas para ligar ao teste
+async function modoTurma(t) { if (ehESC(t)) return 'descritiva'; if (await ehCOMP(t)) return 'competencias'; return ehSEM(t) ? 'semestral' : 'numerica'; }
+// pares turma × disciplina que esta sessão pode usar (professor: os seus; Direcção: todos)
+async function paresTestes(req, prof) {
+  const [a, discs] = await Promise.all([atribuicoes(req.escola), procurarTodos('disciplina', daEscola(req.escola))]);
+  const DM = Object.fromEntries(discs.map(d => [d._id, d])), TM = Object.fromEntries(a.turmas.map(t => [t._id, t]));
+  const L = a.pares.filter(p => DM[p.disciplina] && TM[p.turma] && (!prof || p.professores.has(req.sessao.u)));
+  const modos = {}; for (const t of [...new Set(L.map(p => p.turma))]) modos[t] = await modoTurma(TM[t]);
+  return { DM, TM, pares: L.map(p => ({ turma: p.turma, turma_nome: TM[p.turma]['Nome'] || '', disciplina: p.disciplina, disciplina_nome: DM[p.disciplina]['Nome'] || '', cor: DM[p.disciplina]['Cor'] || '#0A64DC',
+    modo: modos[p.turma], periodos: PERIODOS(TM[p.turma]) }))
+    .sort((x, y) => x.turma_nome.localeCompare(y.turma_nome, 'pt') || x.disciplina_nome.localeCompare(y.disciplina_nome, 'pt')) };
+}
+const chavePauta = (t, d, tri) => t + '|' + d + '|' + Number(tri);
+function colunaInfo(reg, colId, nEst, modo) {
+  // sem pauta gravada ainda, valem as colunas que o editor de pautas mostra por defeito
+  const g = (reg && lerGrelha(reg['Grelha'])) || (modo === 'semestral' ? PAUTA_SEM() : modo === 'numerica' ? PAUTA_NOVA() : null); if (!g || !colId) return null;
+  const c = (g.colunas || []).find(x => x.id === colId); if (!c) return null;
+  const lanc = Object.values(g.notas || {}).filter(l => l && typeof l[colId] === 'number').length;
+  return { nome: c.nome, peso: c.peso || null, lancadas: lanc, total: nEst };
+}
+function testeOut(t, N, info) {
+  const T = N.TM[t['Turma']] || {}, D = N.DM[t['Disciplina']] || {};
+  return { id: t._id, turma: t['Turma'], turma_nome: T['Nome'] || '', disciplina: t['Disciplina'], disciplina_nome: D['Nome'] || '', cor: D['Cor'] || '#0A64DC',
+    trimestre: Number(t['Trimestre'] || 1), data: t['Data'] || '', inicio: t['Inicio'] || '', fim: t['Fim'] || '', tipo: t['Tipo'] || 'Teste', titulo: t['Titulo'] || '',
+    conteudos: t['Conteudos'] || '', sala: t['Sala'] || '', coluna: t['Coluna'] || '', coluna_nome: info ? info.nome : '', lancadas: info ? info.lancadas : 0, total: info ? info.total : 0,
+    remarcado: !!t['Remarcado'], data_anterior: t['Data Anterior'] || '', criado_por: t['Criado Por'] || '' };
+}
+async function testesLista(req, res, prof) {
+  const b = req.body || {}, hoje = hojeMZ().data;
+  const N = await paresTestes(req, prof), ok = new Set(N.pares.map(p => p.turma + '|' + p.disciplina)), MD = {}; N.pares.forEach(p => { MD[p.turma] = p.modo; });
+  const f = daEscola(req.escola).concat(b.turma ? [{ key: 'Turma', constraint_type: 'equals', value: String(b.turma) }] : []);
+  const [lt, pautas, ests] = await Promise.all([procurarTodos('testeagendado', f, 5000).catch(e => { console.error('[testes]', e.message); return []; }),
+    procurarTodos('pauta', f, 5000), procurarTodos('estudante', f, 100000)]);
+  const P = {}; pautas.forEach(p => { P[chavePauta(p['Turma'], p['Disciplina'], p['Trimestre'])] = p; });
+  const nT = {}; ests.forEach(e => { if ((e['Estado'] || 'activo') === 'activo') nT[e['Turma']] = (nT[e['Turma']] || 0) + 1; });
+  const desde = b.todos ? '' : somaDiasISO(hoje, -120);
+  const L = lt.filter(t => ok.has(t['Turma'] + '|' + t['Disciplina']) && String(t['Data'] || '') >= desde)
+    .map(t => testeOut(t, N, colunaInfo(P[chavePauta(t['Turma'], t['Disciplina'], t['Trimestre'])], t['Coluna'], nT[t['Turma']] || 0, MD[t['Turma']])))
+    .sort((x, y) => x.data.localeCompare(y.data) || x.inicio.localeCompare(y.inicio));
+  res.json({ ok: true, hoje, tipos: TIPOS_TESTE, pares: N.pares, testes: L });
+}
+// colunas da pauta que o teste pode usar
+async function testeColunas(req, res, prof) {
+  const b = req.body || {}, turma = String(b.turma || ''), disc = String(b.disciplina || ''), tri = Number(b.trimestre);
+  if (prof && !await podeLancar(req, turma, disc)) return erro(res, 403, 'Não dá esta disciplina nesta turma. Fale com a Direcção.');
+  if (!trimestreOk(tri)) return erro(res, 400, 'Escolha o trimestre.');
+  const d = await dadosPauta(req.escola, turma, disc, tri);
+  if (d.modo !== 'numerica' && d.modo !== 'semestral') return res.json({ ok: true, modo: d.modo, colunas: [], pode_nova: false });
+  const outros = (await procurarTodos('testeagendado', daEscola(req.escola).concat([{ key: 'Turma', constraint_type: 'equals', value: turma }]), 2000).catch(() => []))
+    .filter(t => t['Disciplina'] === disc && Number(t['Trimestre']) === tri && t['Coluna'] && t._id !== String(b.id || ''));
+  const G = d.grelha, nF = (G.colunas || []).filter(c => c.tipo !== 'EX' && c.tipo !== 'RC').length;
+  res.json({ ok: true, modo: d.modo, soma: G.soma ? (G.soma.lancamento || 'pontos') : '', pode_nova: nF < (d.modo === 'semestral' ? 8 : 10),
+    peso_livre: G.soma ? Math.max(0, 100 - (G.colunas || []).filter(c => c.tipo !== 'EX' && c.tipo !== 'RC').reduce((a, c) => a + (Number(c.peso) || 0), 0)) : null,
+    colunas: (G.colunas || []).map(c => { const o = outros.find(t => t['Coluna'] === c.id);
+      return { id: c.id, nome: c.nome, tipo: c.tipo, peso: c.peso || null, lancadas: Object.values(G.notas || {}).filter(l => l && typeof l[c.id] === 'number').length,
+        ocupada: o ? { id: o._id, data: o['Data'] || '', titulo: o['Titulo'] || o['Tipo'] || 'Teste' } : null }; }) });
+}
+// grava a grelha da pauta pelas mesmas regras do editor de pautas (mantém o estado de publicação)
+async function gravarGrelhaTeste(escola, d, g, quem) {
+  const ids = new Set(d.estudantes.map(e => e.id));
+  const v = d.modo === 'semestral' ? validarSemestral(g, ids) : validarPauta(g, ids);
+  if (typeof v === 'string') throw erroP(400, v);
+  const reg = await pautaDe(escola, d.turma.id, d.disciplina.id, d.trimestre);
+  const campos = { 'Escola': escola, 'Turma': d.turma.id, 'Disciplina': d.disciplina.id, 'Trimestre': d.trimestre, 'Grelha': JSON.stringify(v), 'Publicado': !!(reg && reg['Publicado']), 'Actualizado Por': quem };
+  if (reg) await mudar('pauta', reg._id, campos); else await criar('pauta', campos);
+  return v;
+}
+function novaColuna(d, tipoTeste, peso) {
+  const g = JSON.parse(JSON.stringify(d.grelha)), cols = g.colunas || (g.colunas = []), usados = new Set(cols.map(c => c.id));
+  let c;
+  if (d.modo === 'semestral') {
+    const tr = tipoTeste === 'Trabalho', pre = tr ? 'tr' : 't'; let n = cols.filter(x => x.tipo === 'F' && String(x.id).indexOf(pre) === 0 && (tr || !/^tr/.test(x.id))).length + 1;
+    while (usados.has(pre + n)) n++;
+    c = { id: pre + n, tipo: 'F', nome: (tr ? 'Trabalho ' : 'Teste ') + n };
+    const i = cols.findIndex(x => x.tipo === 'EX' || x.tipo === 'RC'); cols.splice(i < 0 ? cols.length : i, 0, c);
+  } else {
+    let n = cols.filter(x => x.tipo === 'ACS').length + 1; while (usados.has('acs' + n)) n++;
+    c = { id: 'acs' + n, tipo: 'ACS', nome: 'ACS ' + n };
+    const i = cols.findIndex(x => x.tipo === 'ACP'); cols.splice(i < 0 ? cols.length : i, 0, c);
+  }
+  if (g.soma) { const p = Math.round(Number(peso)); if (!(p >= 1 && p <= 100)) throw erroP(400, 'Esta pauta é por somatório: diga quanto vale o teste (de 1 a 100 pontos).'); c.peso = p; }
+  return { g, id: c.id };
+}
+async function quemSou(req, prof) {
+  if (prof) { const eu = await obter('professor', req.sessao.u).catch(() => null); return 'Prof. ' + ((eu && eu['Nome']) || ''); }
+  const eu = await obter('user', req.sessao.u).catch(() => null); return (eu && eu['Nome Completo']) || 'Direcção';
+}
+async function testeGuardar(req, res, prof) {
+  const b = req.body || {}, id = String(b.id || '');
+  const velho = id ? await daMinhaEscola('testeagendado', id, req.escola) : null;
+  if (velho && prof && !await podeLancar(req, velho['Turma'], velho['Disciplina'])) return erro(res, 403, 'Este teste é de uma disciplina que não dá. Fale com a Direcção.');
+  const turma = String(b.turma || ''), disc = String(b.disciplina || ''), tri = Number(b.trimestre);
+  if (!turma || !disc) return erro(res, 400, 'Escolha a turma e a disciplina.');
+  if (prof && !await podeLancar(req, turma, disc)) return erro(res, 403, 'Não dá esta disciplina nesta turma. Fale com a Direcção.');
+  const t = await daMinhaEscola('turma', turma, req.escola); await daMinhaEscola('disciplina', disc, req.escola);
+  if (!trimestreOk(tri) || tri > PERIODOS(t)) return erro(res, 400, ehSEM(t) ? 'Escolha o semestre (1 ou 2).' : 'Escolha o trimestre (1, 2 ou 3).');
+  const data = String(b.data || ''), hoje = hojeMZ().data;
+  if (!dataOk(data)) return erro(res, 400, 'Escolha a data do teste.');
+  if (data < somaDiasISO(hoje, -400) || data > somaDiasISO(hoje, 400)) return erro(res, 400, 'A data do teste tem de ser dentro do ano lectivo.');
+  if (diaDaSemana(data) === 0) return erro(res, 400, 'Essa data é um domingo. Escolha outro dia.');
+  const inicio = String(b.inicio || ''), fim = String(b.fim || '');
+  if (!horaOk(inicio)) return erro(res, 400, 'Escreva a hora de início (ex.: 08:00).');
+  if (fim && (!horaOk(fim) || fim <= inicio)) return erro(res, 400, 'A hora de fim tem de ser depois da hora de início.');
+  const tipo = TIPOS_TESTE.includes(b.tipo) ? b.tipo : 'Teste';
+  let coluna = String(b.coluna || ''), criada = false, aviso = '';
+  const quem = await quemSou(req, prof);
+  const d = await dadosPauta(req.escola, turma, disc, tri);
+  const liga = d.modo === 'numerica' || d.modo === 'semestral';
+  if (!liga) coluna = '';
+  const outros = (await procurarTodos('testeagendado', daEscola(req.escola).concat([{ key: 'Turma', constraint_type: 'equals', value: turma }]), 2000).catch(() => [])).filter(x => x._id !== id);
+  // a mesma coluna da pauta só pode estar ligada a um teste (senão as notas de um apagavam as do outro)
+  const mesmaPauta = velho && velho['Turma'] === turma && velho['Disciplina'] === disc && Number(velho['Trimestre']) === tri;
+  if (coluna === 'nova') {
+    if (mesmaPauta && velho['Coluna'] && velho['Coluna Criada']) { coluna = velho['Coluna']; criada = true; }
+    else { const n = novaColuna(d, tipo, b.peso); await gravarGrelhaTeste(req.escola, d, n.g, quem); coluna = n.id; criada = true; }
+  } else if (coluna) {
+    const c = (d.grelha.colunas || []).find(x => x.id === coluna);
+    if (!c) return erro(res, 409, 'Essa coluna já não existe na pauta. Escolha outra.');
+    const o = outros.find(x => x['Disciplina'] === disc && Number(x['Trimestre']) === tri && x['Coluna'] === coluna);
+    if (o) return erro(res, 409, 'A coluna «' + c.nome + '» já está ligada ao teste de ' + dmCurto(o['Data'] || '') + '. Escolha outra coluna ou «Nova coluna».');
+    criada = !!(mesmaPauta && velho['Coluna'] === coluna && velho['Coluna Criada']);
+  }
+  // no mesmo dia, a mesma turma já tem outros testes: grava, mas avisa
+  const noDia = outros.filter(x => x['Data'] === data);
+  if (noDia.length) aviso = 'Atenção: a turma já tem ' + noDia.length + ' outra(s) avaliação(ões) neste dia.';
+  const campos = { 'Escola': req.escola, 'Turma': turma, 'Disciplina': disc, 'Trimestre': tri, 'Data': data, 'Inicio': inicio, 'Fim': fim, 'Tipo': tipo,
+    'Titulo': txt(b.titulo, 60), 'Conteudos': txt(b.conteudos, 600), 'Sala': txt(b.sala, 40), 'Coluna': coluna, 'Coluna Criada': criada };
+  let novoId = id;
+  if (velho) {
+    if (velho['Data'] && velho['Data'] !== data) { campos['Remarcado'] = true; campos['Data Anterior'] = velho['Data']; }
+    await mudar('testeagendado', id, campos);
+  } else novoId = await criar('testeagendado', Object.assign({ 'Criado Por': quem, 'Remarcado': false, 'Data Anterior': '' }, campos));
+  res.json({ ok: true, id: novoId, coluna, aviso });
+}
+async function testeApagar(req, res, prof) {
+  const t = await daMinhaEscola('testeagendado', String((req.body || {}).id || ''), req.escola);
+  if (prof && !await podeLancar(req, t['Turma'], t['Disciplina'])) return erro(res, 403, 'Este teste é de uma disciplina que não dá. Fale com a Direcção.');
+  let tirada = false;
+  // a coluna que o próprio teste criou sai da pauta, se ainda não tiver notas
+  if (t['Coluna'] && t['Coluna Criada']) {
+    const d = await dadosPauta(req.escola, t['Turma'], t['Disciplina'], Number(t['Trimestre'])).catch(() => null);
+    if (d && (d.modo === 'numerica' || d.modo === 'semestral')) {
+      const c = (d.grelha.colunas || []).find(x => x.id === t['Coluna']);
+      const temNotas = Object.values(d.grelha.notas || {}).some(l => l && typeof l[t['Coluna']] === 'number');
+      if (c && !temNotas && (d.grelha.colunas || []).filter(x => x.tipo !== 'EX' && x.tipo !== 'RC').length > 1) {
+        const g = JSON.parse(JSON.stringify(d.grelha)); g.colunas = g.colunas.filter(x => x.id !== t['Coluna']);
+        await gravarGrelhaTeste(req.escola, d, g, await quemSou(req, prof)).then(() => { tirada = true; }).catch(e => console.error('[testes] coluna', e.message));
+      }
+    }
+  }
+  await apagar('testeagendado', t._id);
+  res.json({ ok: true, coluna_tirada: tirada });
+}
+async function testeAbrirNotas(req, prof) {
+  const t = await daMinhaEscola('testeagendado', String((req.body || {}).id || ''), req.escola);
+  if (prof && !await podeLancar(req, t['Turma'], t['Disciplina'])) throw erroP(403, 'Este teste é de uma disciplina que não dá. Fale com a Direcção.');
+  if (!t['Coluna']) throw erroP(400, 'Este teste não está ligado a nenhuma coluna da pauta. Edite o teste e escolha a coluna.');
+  if (String(t['Data'] || '') > hojeMZ().data) throw erroP(400, 'As notas lançam-se a partir do dia do teste (' + dmCurto(t['Data']) + ').');
+  const d = await dadosPauta(req.escola, t['Turma'], t['Disciplina'], Number(t['Trimestre']));
+  if (d.modo !== 'numerica' && d.modo !== 'semestral') throw erroP(400, 'Nesta turma as notas lançam-se na página de Notas.');
+  const c = (d.grelha.colunas || []).find(x => x.id === t['Coluna']);
+  if (!c) throw erroP(409, 'A coluna deste teste já não existe na pauta. Edite o teste e escolha outra.');
+  const exame = c.tipo === 'EX' || c.tipo === 'RC', pontos = !!d.grelha.soma && !exame && (d.grelha.soma.lancamento || 'pontos') === 'pontos';
+  return { t, d, c, max: pontos ? Number(c.peso) || 20 : 20, pontos };
+}
+async function testeNotas(req, res, prof) {
+  const { t, d, c, max, pontos } = await testeAbrirNotas(req, prof);
+  const N = d.grelha.notas || {};
+  res.json({ ok: true, teste: { id: t._id, data: t['Data'], tipo: t['Tipo'] || 'Teste', titulo: t['Titulo'] || '', turma_nome: d.turma.nome, disciplina_nome: d.disciplina.nome, trimestre: d.trimestre },
+    coluna: { id: c.id, nome: c.nome }, max, pontos, publicado: d.publicado,
+    estudantes: d.estudantes.map(e => ({ id: e.id, nome: e.nome, numero: e.numero, nota: N[e.id] && typeof N[e.id][c.id] === 'number' ? N[e.id][c.id] : null })) });
+}
+async function testeNotasGuardar(req, res, prof) {
+  const { d, c } = await testeAbrirNotas(req, prof);
+  const b = req.body || {}, vind = (b.notas && typeof b.notas === 'object') ? b.notas : {};
+  const g = JSON.parse(JSON.stringify(d.grelha)); g.notas = g.notas || {};
+  for (const e of d.estudantes) {
+    if (!Object.prototype.hasOwnProperty.call(vind, e.id)) continue;
+    const v = vind[e.id], l = g.notas[e.id] || (g.notas[e.id] = {});
+    if (v === null || v === '' || v === undefined) delete l[c.id]; else l[c.id] = v;
+    if (!Object.keys(l).length) delete g.notas[e.id];
+  }
+  const v = await gravarGrelhaTeste(req.escola, d, g, await quemSou(req, prof));
+  const lancadas = Object.values(v.notas || {}).filter(l => l && typeof l[c.id] === 'number').length;
+  res.json({ ok: true, lancadas, total: d.estudantes.length, publicado: d.publicado });
+}
+// portal: testes da turma do educando (dos últimos 30 dias em diante); a nota só aparece com a pauta publicada
+async function testesDoEstudante(escola, est, cache) {
+  const turma = est['Turma']; if (!turma) return [];
+  const hoje = hojeMZ().data, desde = somaDiasISO(hoje, -30), f = daEscola(escola).concat([{ key: 'Turma', constraint_type: 'equals', value: turma }]);
+  const lt = (await (cache['tt' + turma] || (cache['tt' + turma] = procurarTodos('testeagendado', f, 2000).catch(() => [])))).filter(t => String(t['Data'] || '') >= desde);
+  if (!lt.length) return [];
+  const [discs, pautas] = await Promise.all([cache.discsT || (cache.discsT = procurarTodos('disciplina', daEscola(escola))), cache['pt' + turma] || (cache['pt' + turma] = procurarTodos('pauta', f, 2000))]);
+  const DM = Object.fromEntries(discs.map(d => [d._id, d])), P = {}; pautas.forEach(p => { P[chavePauta(p['Turma'], p['Disciplina'], p['Trimestre'])] = p; });
+  return lt.map(t => {
+    const D = DM[t['Disciplina']] || {}, reg = P[chavePauta(turma, t['Disciplina'], t['Trimestre'])];
+    let nota = null, de = 20;
+    if (reg && reg['Publicado'] && t['Coluna']) { const g = lerGrelha(reg['Grelha']) || {}, c = (g.colunas || []).find(x => x.id === t['Coluna']), l = (g.notas || {})[est._id];
+      if (c && l && typeof l[c.id] === 'number') { nota = l[c.id]; if (g.soma && c.tipo !== 'EX' && c.tipo !== 'RC' && (g.soma.lancamento || 'pontos') === 'pontos') de = Number(c.peso) || 20; } }
+    return { id: t._id, data: t['Data'] || '', inicio: t['Inicio'] || '', fim: t['Fim'] || '', tipo: t['Tipo'] || 'Teste', titulo: t['Titulo'] || '', conteudos: t['Conteudos'] || '', sala: t['Sala'] || '',
+      disciplina: D['Nome'] || '', cor: D['Cor'] || '#0A64DC', trimestre: Number(t['Trimestre'] || 1), remarcado: !!t['Remarcado'], data_anterior: t['Data Anterior'] || '', nota, de };
+  }).sort((x, y) => x.data.localeCompare(y.data) || x.inicio.localeCompare(y.inicio));
+}
+app.post('/prof/testes', exigeProfessor, rota((req, res) => testesLista(req, res, true)));
+app.post('/prof/teste-colunas', exigeProfessor, rota((req, res) => testeColunas(req, res, true)));
+app.post('/prof/teste-guardar', exigeProfessor, rota((req, res) => testeGuardar(req, res, true)));
+app.post('/prof/teste-apagar', exigeProfessor, rota((req, res) => testeApagar(req, res, true)));
+app.post('/prof/teste-notas', exigeProfessor, rota((req, res) => testeNotas(req, res, true)));
+app.post('/prof/teste-notas-guardar', exigeProfessor, rota((req, res) => testeNotasGuardar(req, res, true)));
+app.post('/testes', exigeDireccao, rota((req, res) => testesLista(req, res, false)));
+app.post('/teste-colunas', exigeDireccao, rota((req, res) => testeColunas(req, res, false)));
+app.post('/teste-guardar', exigeDireccao, rota((req, res) => testeGuardar(req, res, false)));
+app.post('/teste-apagar', exigeDireccao, rota((req, res) => testeApagar(req, res, false)));
+app.post('/teste-notas', exigeDireccao, rota((req, res) => testeNotas(req, res, false)));
+app.post('/teste-notas-guardar', exigeDireccao, rota((req, res) => testeNotasGuardar(req, res, false)));
+
 // resumo da turma no trimestre: estudantes × disciplinas com a média
 app.post('/pautas-turma', exigeDireccao, rota(async (req, res) => {
   const b = req.body || {}, tri = Number(b.trimestre);
